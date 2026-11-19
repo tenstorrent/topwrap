@@ -1,0 +1,31 @@
+# Wrapper-level parameters, module-suffixed localparams, and per-instance
+# parameter binds.
+name: wrapper_params_top
+
+parameters:
+  NUM_DST_INST: 8
+  NUM_TRACE_INST: 4
+
+localparams:
+  DST_W__param_sink: (NUM_DST_INST==0)?32'd1:NUM_DST_INST
+
+external:
+  ports:
+    in:
+      - name: din
+        bound: [DST_W__param_sink-1, 0]
+
+ips:
+  sink_a:
+    file: file:examples/ir_examples/wrapper_parameters/ips/param_sink.yaml
+    parameters:
+      WIDTH: DST_W__param_sink
+  sink_b:
+    file: file:examples/ir_examples/wrapper_parameters/ips/param_sink.yaml
+    parameters:
+      WIDTH: NUM_TRACE_INST
+
+connections:
+  ports:
+    sink_a:
+      din: din

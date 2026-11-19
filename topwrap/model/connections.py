@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Generic, Optional, TypeVar, Union
 
+from topwrap.model.condition import ConditionPath, legacy_condition, normalize_condition_path
 from topwrap.model.hdl_types import Bit, Logic, LogicSelect
 from topwrap.model.misc import ElaboratableValue, ModelBase, VariableName
 
@@ -44,6 +45,21 @@ class Port(ModelBase):
     #: The default value to assign to this port if left unconnected.
     default_value: Optional[ElaboratableValue]
 
+    #: Optional `ifdef` macro name. When set, the SV backend groups this port
+    #: under `` `ifdef <condition> ... `endif `` in the parent module's port
+    #: list. Conditions on design-level external ports must be authored
+    #: explicitly — the SV backend NEVER infers them from same-named
+    #: conditional component ports (e.g. a `cold_reset_n` connected only to a
+    #: conditional component port stays unconditional).
+    condition: Optional[str]
+    condition_path: ConditionPath
+    #: Optional condition -> direction overrides for the port declaration.
+    #: Connections still use the canonical direction above; this is only for
+    #: declaration-time tool variants such as VERILATOR requiring an inout to
+    #: appear as an output.
+    direction_overrides: dict[str, PortDirection]
+    conditional_declarations: list[tuple[ConditionPath, PortDirection, Logic]]
+
     def __init__(
         self,
         *,
@@ -51,12 +67,45 @@ class Port(ModelBase):
         direction: PortDirection,
         type: Optional[Logic] = None,
         default_value: Optional[ElaboratableValue] = None,
+        condition: Optional[str] = None,
+        condition_path=None,
+        direction_overrides: Optional[dict[str, PortDirection]] = None,
     ):
         super().__init__()
         self.name = name
         self.direction = direction
         self.type = Bit() if type is None else type
         self.default_value = default_value
+        self.condition_path = normalize_condition_path(condition, condition_path)
+        self.condition = condition or legacy_condition(self.condition_path)
+        self.direction_overrides = direction_overrides or {}
+        self.conditional_declarations = []
+        if self.condition_path:
+            self.add_conditional_declaration(
+                self.condition_path,
+                self.direction,
+                self.type,
+            )
+
+    def add_conditional_declaration(
+        self,
+        condition_path,
+        direction: PortDirection,
+        type: Logic,
+    ) -> None:
+        declaration = (
+            normalize_condition_path(condition_path=condition_path),
+            direction,
+            type,
+        )
+        if declaration not in self.conditional_declarations:
+            self.conditional_declarations.append(declaration)
+
+    @property
+    def direction_override(self) -> Optional[tuple[str, PortDirection]]:
+        if not self.direction_overrides:
+            return None
+        return next(iter(self.direction_overrides.items()))
 
     def __eq__(self, value: object) -> bool:
         if isinstance(value, Port):

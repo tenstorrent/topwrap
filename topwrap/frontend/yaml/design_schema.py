@@ -9,9 +9,11 @@ import marshmallow
 import marshmallow_dataclass
 
 from topwrap.backend.yaml.common.ip_core_schema import (
+    IPCoreComplexSignal,
     IPCoreDescription,
     IPCoreParameter,
     IPCoreParameterField,
+    Signal,
 )
 from topwrap.common_serdes import (
     HexInt,
@@ -22,6 +24,7 @@ from topwrap.common_serdes import (
 )
 from topwrap.hdl_parsers_utils import PortDirection
 from topwrap.interconnects.types import INTERCONNECT_TYPES
+from topwrap.model.condition import ConditionalPathFrame
 from topwrap.model.config import ConfigDescription
 from topwrap.model.misc import Identifier
 
@@ -32,6 +35,138 @@ class DesignIPGenerate(MarshmallowDataclassExtensions):
     provider: str
     #: Provider-specific options, passed to the generator as-is
     options: Dict[str, Any] = ext_field(dict)
+
+
+@marshmallow_dataclass.dataclass(frozen=True)
+class InstanceSpec(MarshmallowDataclassExtensions):
+    """Instance specification within a case/if block."""
+
+    module: str
+    """Module name to instantiate"""
+
+    name: str
+    """Instance name"""
+
+    parameters: Dict[str, Any] = ext_field(dict)
+    """Parameter overrides for this instance"""
+
+    ports: Optional[List[str]] = ext_field(None)
+    """Ports this branch's module declares; when set, only these pins are emitted"""
+
+
+@marshmallow_dataclass.dataclass(frozen=True)
+class BlockSpec(MarshmallowDataclassExtensions):
+    """Block specification for case branch or if branch."""
+
+    name: str
+    """Begin block name"""
+
+    instance: InstanceSpec
+    """Instance to create within this block"""
+
+
+@marshmallow_dataclass.dataclass(frozen=True)
+class CaseSpec(MarshmallowDataclassExtensions):
+    """Case statement conditional specification."""
+
+    condition: str
+    """Expression for case (e.g., 'c < NUM_CORES')"""
+
+    cases: Dict[int, BlockSpec]
+    """Map of case values to blocks"""
+
+
+@marshmallow_dataclass.dataclass(frozen=True)
+class IfBranchSpec(MarshmallowDataclassExtensions):
+    """Single if/elseif/else branch specification."""
+
+    block: BlockSpec
+    """Block to execute for this branch"""
+
+    condition: Optional[str] = ext_field(None)
+    """Condition for 'if' (first branch)"""
+
+    elseif: Optional[str] = ext_field(None)
+    """Condition for 'elseif' branches"""
+
+    else_: Optional[bool] = ext_field(None, data_key="else")
+    """True for 'else' branch (no condition)"""
+
+
+@marshmallow_dataclass.dataclass(frozen=True)
+class GenerateArraySpec(MarshmallowDataclassExtensions):
+    """Specification for generating genvar loops (with optional conditionals)."""
+
+    generate_name: str
+    """Name for the generate block (e.g., 'cores')"""
+
+    size: Union[int, str]
+    """Loop bound - can be literal integer or parameter name"""
+
+    index_var: str = "c"
+    """Genvar variable name (default 'c')"""
+
+    # Simple instantiation (no conditional)
+    module: Optional[str] = ext_field(None)
+    """Module name for simple (non-conditional) instantiation"""
+
+    instance_name: Optional[str] = ext_field(None)
+    """Instance name for simple instantiation"""
+
+    parameters: Dict[str, Any] = ext_field(dict)
+    """Parameters for simple instantiation"""
+
+    # Conditional: case statement
+    case: Optional[CaseSpec] = ext_field(None)
+    """Case statement conditional specification"""
+
+    # Conditional: if/elseif/else
+    if_: Optional[List[IfBranchSpec]] = ext_field(None, data_key="if")
+    """If/elseif/else conditional specification"""
+
+
+@marshmallow_dataclass.dataclass(frozen=True)
+class ConditionalInstanceVariant(MarshmallowDataclassExtensions):
+    """One preprocessor-selected interface for a component instance."""
+
+    ports: List[str]
+    """Ports available on the selected module implementation."""
+
+    module: Optional[str] = ext_field(None)
+    """SystemVerilog module instantiated by this branch."""
+
+    parameters: Optional[List[str]] = ext_field(None)
+    """Parameters available on the selected module implementation.
+
+    ``None`` preserves the legacy behavior where all component parameter
+    mappings are emitted.  A list filters the mappings for this branch in the
+    same way that ``ports`` filters port mappings.
+    """
+
+    condition: Optional[str] = ext_field(None)
+    """Preprocessor symbol selecting this variant."""
+
+    default: bool = ext_field(False)
+    """Whether this is the final `else` branch."""
+
+
+@marshmallow_dataclass.dataclass(frozen=True)
+class DesignParameterMacro(MarshmallowDataclassExtensions):
+    r"""A macro supplying an instance's whole parameter list.
+
+    Emitted verbatim as ``\`name(arguments...)`` at the head of the instance's
+    ``#()``. The macro's expansion is opaque here: a design may bundle a
+    configuration and the types derived from it behind one name, and this
+    carries that name rather than restating what it expands to.
+    """
+
+    name: str
+    arguments: List[str] = ext_field(list)
+    """Macro arguments, emitted comma-separated. Empty means no argument list
+    at all, so the macro is referenced bare."""
+
+    condition: Optional[str] = ext_field(None)
+    """Preprocessor symbol guarding the macro, as elsewhere."""
 
 
 @marshmallow_dataclass.dataclass(frozen=True)
@@ -53,8 +188,16 @@ class DesignIP(MarshmallowDataclassExtensions):
             values=IPCoreParameterField(),
         ),
     )
+    parameter_macro: Optional[DesignParameterMacro] = ext_field(None)
+    # Emit this verbatim as the instantiated module's name. A subtree
+    # built once per configuration is named by a macro, so the parent
+    # picks one without being regenerated.
+    module_name_expression: Optional[str] = ext_field(None)
     clocks: dict[str, str] = ext_field(dict)
     resets: dict[str, str] = ext_field(dict)
+    generate_array: Optional[GenerateArraySpec] = ext_field(None)
+    ifdef_instance: Optional[str] = ext_field(None)
+    conditional_variants: Optional[List[ConditionalInstanceVariant]] = ext_field(None)
 
     @marshmallow.validates_schema
     def _validate_source(self, data: Dict[str, Any], **kwargs: Any):
@@ -76,27 +219,71 @@ class DesignIP(MarshmallowDataclassExtensions):
         return self.file.to_path()
 
 
+def _signal_name(sig: Signal) -> str:
+    """Extract the bare name from any of the `Signal` union shapes."""
+    if isinstance(sig, IPCoreComplexSignal):
+        return sig.name
+    if isinstance(sig, str):
+        return sig
+    return sig[0]
+
+
+_T = Union[str, int]
+
+
 @marshmallow_dataclass.dataclass(frozen=True)
-class DesignExternalPortDefinition(MarshmallowDataclassExtensions):
+class DesignInoutFanout(MarshmallowDataclassExtensions):
+    """Top-level inout port wired to multiple component ports.
+
+    Allows one external inout to fan out to several components.  The legacy
+    2-tuple form ``[comp, port]`` is still accepted alongside this dict form.
+    """
+
     name: str
-    bound: List[Tuple[Union[str, int], Union[str, int]]] = ext_field(list, inline_depth=1)
-
-
-DesignExternalPort = Union[str, DesignExternalPortDefinition]
+    fanout: List[Tuple[str, str]] = ext_field(list, inline_depth=1)
+    #: Packed-array bounds. ``(upper, lower)`` for one-dim; a tuple of
+    #: pairs for multi-dim. Same shape contract as
+    #: ``IPCoreComplexSignal.bound`` — tuples (not lists) so the parent
+    #: dataclass stays hashable.
+    bound: Optional[Union[Tuple[_T, _T], Tuple[Tuple[_T, _T], ...]]] = ext_field(None)
+    slice: Optional[Tuple[_T, _T]] = ext_field(None)
+    #: Per-fanout slice into the external inout, keyed by component instance
+    #: name (e.g. ``{"ls": (1, 0), "mc": (3, 2)}``). When set, that fanout
+    #: entry's component port connects to ``name[upper:lower]`` rather than
+    #: the full external inout.
+    slices: Dict[str, Tuple[_T, _T]] = ext_field(dict)
+    #: Optional `ifdef` macro name. Overrides each component's IP-YAML
+    #: condition for the inout fanout port-map — the same component port
+    #: may appear under multiple IP-YAML conditions (e.g. both `VERILATOR`
+    #: and `SENSOR_EN`), but the design knows which one is
+    #: authoritative at this assembly level.
+    condition: Optional[str] = ext_field(None)
+    condition_path: Optional[Tuple[ConditionalPathFrame, ...]] = ext_field(None)
+    #: Optional condition -> direction override for declaration-only tool
+    #: variants. At most one entry is supported. Example:
+    #: {"VERILATOR": "out"} emits the same port as output under VERILATOR
+    #: and keeps the normal direction otherwise.
+    direction_overrides: Dict[str, str] = ext_field(dict)
 
 
 @marshmallow_dataclass.dataclass(frozen=True)
 class DesignExternalPorts(MarshmallowDataclassExtensions):
-    input: List[DesignExternalPort] = ext_field(list, data_key="in")
-    output: List[DesignExternalPort] = ext_field(list, data_key="out")
-    inout: List[Tuple[str, str]] = ext_field(list, inline_depth=1)
+    input: List[Signal] = ext_field(list, data_key="in", inline_depth=1)
+    output: List[Signal] = ext_field(list, data_key="out", inline_depth=1)
+    inout: List[Union[Tuple[str, str], DesignInoutFanout]] = ext_field(list, inline_depth=1)
 
     @cached_property
     def flat(self):
-        return [*self.input, *self.output, *self.inout]
+        return [
+            *(_signal_name(s) for s in self.input),
+            *(_signal_name(s) for s in self.output),
+            *[e if isinstance(e, tuple) else e.name for e in self.inout],
+        ]
 
     @cached_property
-    def as_dict(self) -> Dict[PortDirection, Union[List[str], List[Tuple[str, str]]]]:
+    def as_dict(
+        self,
+    ) -> Dict[PortDirection, Union[List[Signal], List[Union[Tuple[str, str], DesignInoutFanout]]]]:
         return {
             PortDirection.IN: self.input,
             PortDirection.OUT: self.output,
@@ -158,7 +345,16 @@ class DesignSectionResetDomain(MarshmallowDataclassExtensions):
     synchronous_to: Optional[str] = ext_field(None)
 
 
-DS_PortsT = Dict[str, Dict[str, Union[int, str, Tuple[str, str]]]]
+# Connection ref shapes:
+#   Target dictionary keys may select a sink range using ``port[upper:lower]``.
+#   int / str        — constant or external port name.
+#   (str, str)       — full-port reference to ``inst.port``.
+#   (str, str, T, T) — bit-selected reference to
+#                      ``inst.port[upper:lower]``. ``T`` follows the
+#                      rest of the schema's ``_T = Union[str, int]``
+#                      so the bounds can be symbolic expressions
+#                      (resolved at SV elaboration time).
+DS_PortsT = Dict[str, Dict[str, Union[int, str, Tuple[str, str], Tuple[str, str, _T, _T]]]]
 DS_InterfacesT = Dict[str, Dict[str, Union[str, Tuple[str, str]]]]
 
 
@@ -253,6 +449,70 @@ class DesignDescriptionSchema(marshmallow.Schema):
         raise marshmallow.ValidationError(final)
 
 
+@marshmallow_dataclass.dataclass(frozen=True)
+class DesignNet(MarshmallowDataclassExtensions):
+    """Top-scope intermediate wire whose type is sourced from a component port.
+
+    The wire is declared at the top of the module body; topwrap looks up
+    the resolved source port's IR type and serializes it (preserving
+    typedef name and dimensions when present). When ``bound`` is set it
+    overrides the inferred source-port type (e.g. for a net whose width
+    differs from the port it is sourced from).
+    """
+
+    name: str
+    source: Optional[Tuple[str, str]] = ext_field(None)
+    fanout: List[Tuple[str, str]] = ext_field(list, inline_depth=1)
+    bound: Optional[Any] = ext_field(None)
+    condition: Optional[str] = ext_field(None)
+    condition_path: Optional[Tuple[ConditionalPathFrame, ...]] = ext_field(None)
+    primitive: Optional[str] = ext_field(None)
+
+
+@marshmallow_dataclass.dataclass(frozen=True)
+class DesignModuleInclude(MarshmallowDataclassExtensions):
+    """`` `include `` directives emitted inside the module body before ``endmodule``."""
+
+    includes: List[str] = ext_field(list)
+    condition: Optional[str] = ext_field(None)
+
+
+@marshmallow_dataclass.dataclass(frozen=True)
+class DesignConditionalImport(MarshmallowDataclassExtensions):
+    """Package imports emitted in the module header under an `ifdef guard.
+
+    They are visible within the generated module only when the preprocessor
+    macro is defined.
+    """
+
+    condition: str
+    packages: List[str] = ext_field(list)
+
+
+@marshmallow_dataclass.dataclass(frozen=True)
+class DesignConditionalParameterGroup(MarshmallowDataclassExtensions):
+    """Wrapper parameters emitted only when a preprocessor condition is active."""
+
+    condition: str
+    parameters: Dict[str, IPCoreParameter] = ext_field(dict, deep_cleanup=True)
+
+
+@marshmallow_dataclass.dataclass(frozen=True)
+class DesignConditionalAssign(MarshmallowDataclassExtensions):
+    """A verbatim ``assign lhs = rhs;`` optionally wrapped in an `ifdef guard.
+
+    ``condition`` accepts a macro name (``MACRO`` -> `ifdef) or a negated
+    macro (``!MACRO`` -> `ifndef). This is the "else" companion of
+    ``ifdef_instance``: when a gated instance is compiled out, a conditional
+    assign can bind the orphaned internal net to a conditionally-declared
+    boundary port instead.
+    """
+
+    lhs: str
+    rhs: str
+    condition: Optional[str] = ext_field(None)
+
+
 @marshmallow_dataclass.dataclass(frozen=True, base_schema=DesignDescriptionSchema)
 class DesignDescription(MarshmallowDataclassExtensions):
     name: Optional[str] = ext_field(
@@ -261,6 +521,29 @@ class DesignDescription(MarshmallowDataclassExtensions):
     vendor: Optional[str] = ext_field(None)
     library: Optional[str] = ext_field(None)
     version: Optional[str] = ext_field(None)
+    parameters: Dict[str, IPCoreParameter] = ext_field(dict, deep_cleanup=True)
+    #: Wrapper-level localparams (not externally overridable). Values are
+    #: (possibly symbolic) expressions that may reference `parameters` above.
+    #: Placement is decided by use: a localparam appearing in any port width is
+    #: emitted in the module header `#()`, otherwise in the body. Insertion
+    #: order is preserved so inter-dependent entries declare in dependency order.
+    localparams: Dict[str, IPCoreParameter] = ext_field(dict, deep_cleanup=True)
+    imports: List[str] = ext_field(list)
+    conditional_imports: List[DesignConditionalImport] = ext_field(list)
+    conditional_parameters: List[DesignConditionalParameterGroup] = ext_field(list)
+    conditional_assigns: List[DesignConditionalAssign] = ext_field(list, inline_depth=1)
+    name_is_expression: Optional[bool] = ext_field(None)
+    r"""Emit `name` verbatim rather than as an identifier, so it may be a macro
+    reference such as ``\`MOD_NAME``."""
+
+    prologue: Optional[str] = ext_field(None)
+    epilogue: Optional[str] = ext_field(None)
+    header_parameter_macros: List[str] = ext_field(list)
+    """Verbatim entries leading the module's own parameter port list, such as
+    a macro that expands to parameter declarations."""
+    nets: List["DesignNet"] = ext_field(list, inline_depth=1)
+    module_includes: List["DesignModuleInclude"] = ext_field(list, inline_depth=1)
+    connection_conditions: Dict[str, Dict[str, Any]] = ext_field(dict)
     connections: ConnectionsSection = ext_field(ConnectionsSection)
     ips: Dict[str, DesignIP] = ext_field(dict)
     connections: ConnectionsSection = ext_field(ConnectionsSection)

@@ -89,7 +89,11 @@ class IPCoreDescriptionFrontend:
         return self.parse(None, desc)
 
     def parse(self, source: Optional[Path], desc: IPCoreDescription) -> Module:
-        mod = Module(id=desc.id, refs=[FileReference(source)] if source else ())
+        mod = Module(
+            id=desc.id,
+            refs=[FileReference(source)] if source else (),
+            conditionals=desc.conditionals,
+        )
 
         types = {}
 
@@ -115,6 +119,17 @@ class IPCoreDescriptionFrontend:
                         f"Unexpected slice in definition of port '{port.io.name}'"
                     )
 
+        # Ports under `conditionals:` exist only when their macro is defined. They
+        # are still added to the module so that they can be connected.
+        for condition_name, cond_ports in desc.conditionals.items():
+            for dir, ports in (
+                (PortDirection.IN, cond_ports.input),
+                (PortDirection.OUT, cond_ports.output),
+                (PortDirection.INOUT, cond_ports.inout),
+            ):
+                for signal in ports:
+                    self._parse_signal(mod, dir, signal, types, condition=condition_name)
+
         self._parse_clocks_resets(desc, mod)
 
         self._parse_intfs(desc, mod, types)
@@ -123,7 +138,7 @@ class IPCoreDescriptionFrontend:
 
         return mod
 
-    def _parse_signal(
+    def _parse_signal(  # noqa: C901
         self,
         mod: Module,
         direction: PortDirection,
@@ -132,6 +147,7 @@ class IPCoreDescriptionFrontend:
         intf_sig: Optional[InterfaceSignal] = None,
         intf_mode: Optional[InterfaceMode] = None,
         intf_subs_types: dict[ObjectId[InterfaceSignal], Logic] | None = None,
+        condition: Optional[str] = None,
     ) -> Union[Port, ReferencedPort]:
         inferred_type = (
             intf_subs_types.get(intf_sig._id, Bit())
@@ -160,12 +176,25 @@ class IPCoreDescriptionFrontend:
                                 to_dims(dim) for dim in cast(Sequence[Sequence[str | int]], bounds)
                             ]
                         )
-                else:
-                    if signal.type not in types:
-                        raise IPCoreDescriptionFrontendException(
-                            f"Signal '{signal.name}' references unknown type '{signal.type}'"
-                        )
+                elif signal.type in types:
                     type = types[signal.type]
+                else:
+                    # A type not declared under `types` is a typedef from an
+                    # imported SV package: keep its name and mark it external
+                    # so the backend does not emit a definition for it.
+                    bounds = signal.bound
+                    if bounds is None:
+                        type = Bit(name=signal.type, external=True)
+                    else:
+                        if not isinstance(bounds[0], tuple):
+                            bounds = (cast(tuple[str | int, str | int], bounds),)
+                        type = Bits(
+                            name=signal.type,
+                            dimensions=[
+                                to_dims(dim) for dim in cast(Sequence[Sequence[str | int]], bounds)
+                            ],
+                            external=True,
+                        )
                 default = ElaboratableValue(signal.default) if signal.default is not None else None
 
                 if default is not None and direction is not PortDirection.IN:
@@ -173,12 +202,27 @@ class IPCoreDescriptionFrontend:
                         f"Default value '{default}' assigned to non-input port '{signal.name}'"
                     )
 
+                paths = signal.condition_paths
+                path = paths[0] if paths else signal.condition_path
                 if not (port := mod.ports.find_by_name(signal.name)):
                     mod.add_port(
                         port := Port(
-                            name=signal.name, type=type, direction=direction, default_value=default
+                            name=signal.name,
+                            type=type,
+                            direction=direction,
+                            default_value=default,
+                            condition=signal.condition or condition,
+                            condition_path=path,
                         )
                     )
+                    # A port declared in several preprocessor branches is
+                    # reachable by each; every path renders as its own
+                    # guarded declaration.
+                    for extra in (paths or ())[1:]:
+                        port.add_conditional_declaration(extra, direction, type)
+                else:
+                    for extra in paths or ([path] if path else []):
+                        port.add_conditional_declaration(extra, direction, type)
 
                 if slice is not None:
                     return ReferencedPort.external(
@@ -204,7 +248,9 @@ class IPCoreDescriptionFrontend:
             type = Bits(dimensions=[to_dims(data[1:3])])
 
         if not (port := mod.ports.find_by_name(data[0])):
-            mod.add_port(port := Port(name=data[0], type=type, direction=direction))
+            mod.add_port(
+                port := Port(name=data[0], type=type, direction=direction, condition=condition)
+            )
 
         if slice is not None:
             return ReferencedPort.external(
@@ -212,6 +258,55 @@ class IPCoreDescriptionFrontend:
             )
         else:
             return port
+
+    @staticmethod
+    def signal_shape(
+        signal: Signal,
+    ) -> tuple[str, Logic, Optional[Dimensions], Optional[ElaboratableValue]]:
+        """Name, type, slice and default of a signal declaration, without
+        adding anything to a module."""
+
+        def to_dims(lst: Sequence[Union[str, int]]):
+            return Dimensions(
+                upper=ElaboratableValue(lst[0]),
+                lower=ElaboratableValue(lst[1]),
+            )
+
+        if isinstance(signal, IPCoreComplexSignal):
+            slice = None if signal.slice is None else to_dims(signal.slice)
+            # `external=True` only when the user explicitly named a typedef;
+            # the named type is assumed to come from an imported package and
+            # must not be re-emitted by the backend's auto-package collector.
+            external = signal.type is not None
+            if signal.bound is None:
+                type = Bit(name=signal.type, external=external)
+            else:
+                # `bound` is either a single ``(upper, lower)`` pair (legacy
+                # one-dim) or a list of such pairs (multi-dim). Distinguish
+                # by looking at the first element: scalars (str/int) mean
+                # flat shape; anything else (list/tuple) means we already
+                # have the per-dim list. ``Bits.dimensions`` is already a
+                # list so multi-dim falls through to the SV backend's
+                # multi-bracket renderer with no further work.
+                first = signal.bound[0]
+                pairs = [signal.bound] if isinstance(first, (str, int)) else list(signal.bound)
+                type = Bits(
+                    name=signal.type,
+                    dimensions=[to_dims(p) for p in pairs],
+                    external=external,
+                )
+            default = ElaboratableValue(signal.default) if signal.default is not None else None
+
+            return signal.name, type, slice, default
+
+        data = [signal] if isinstance(signal, str) else signal
+        slice = to_dims(data[3:5]) if len(data) == 5 else None
+        if len(data) == 1:
+            type = Bit()
+        else:
+            type = Bits(dimensions=[to_dims(data[1:3])])
+
+        return data[0], type, slice, None
 
     def _parse_intfs(self, desc: IPCoreDescription, mod: Module, types: dict[str, Logic]):
         for iname, iface in desc.interfaces.items():

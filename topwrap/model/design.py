@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Iterable, Iterator, Mapping, Optional, Union
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, Optional, Sequence, Union
 
 from topwrap.model.config import ConfigDescription
 from topwrap.model.connections import (
@@ -58,6 +58,17 @@ class ModuleInstance(ModelBase):
     #: Corresponds to "#(.WIDTH(32))" in the above Verilog construct.
     parameters: dict[ObjectId[Parameter], ElaboratableValue]
 
+    #: A macro supplying this instance's parameters instead of, or ahead of,
+    #: the individual values above: ``(name, arguments, condition)``, emitted
+    #: as ``\`name(arguments...)`` at the head of the ``#()``.
+    parameter_macro: Optional[tuple[str, Sequence[str], Optional[str]]]
+
+    #: Emitted verbatim in place of the module's name. A subtree built once per
+    #: configuration is named by a macro, so the parent selects one without
+    #: being regenerated. Carried on the instance rather than the module
+    #: because one module object may back several instances.
+    module_name_expression: Optional[str]
+
     #: Assignments between this instance's clock inputs and clock domains.
     clocks: dict[ObjectId[Clock], ClockDomain]
 
@@ -67,21 +78,41 @@ class ModuleInstance(ModelBase):
     #: Reference to the design that contains this component
     parent: Design
 
+    #: Optional generate array specification for genvar loop generation
+    generate_array: Optional[Any]  # Will be GenerateArraySpec from design_schema
+
+    #: Optional preprocessor macro that guards this entire instance block.
+    #: When set, the emitted SV wraps the instantiation in `ifdef / `endif.
+    condition: Optional[str]
+
+    #: Optional ordered interfaces selected with `ifdef / `else.
+    conditional_variants: Optional[Any]
+
     def __init__(
         self,
         *,
         name: VariableName,
         module: Module,
         parameters: Mapping[ObjectId[Parameter], ElaboratableValue] = {},
+        parameter_macro: Optional[tuple[str, Sequence[str], Optional[str]]] = None,
+        module_name_expression: Optional[str] = None,
         clocks: Mapping[ObjectId[Clock], ClockDomain] = {},
         resets: Mapping[ObjectId[Reset], ResetDomain] = {},
+        generate_array: Optional[Any] = None,
+        condition: Optional[str] = None,
+        conditional_variants: Optional[Any] = None,
     ) -> None:
         super().__init__()
         self.name = name
         self.module = module
         self.parameters = {}
+        self.parameter_macro = parameter_macro
+        self.module_name_expression = module_name_expression
         self.clocks = {}
         self.resets = {}
+        self.generate_array = generate_array
+        self.condition = condition
+        self.conditional_variants = conditional_variants
         self.parameters.update(parameters)
         self.clocks.update(clocks)
         self.resets.update(resets)

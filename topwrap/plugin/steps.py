@@ -254,12 +254,18 @@ class InterfaceFlattenTransformation(Transformation):
 class SystemVerilogOutputStage(OutputStage):
     name: str = "SystemVerilog module"
 
+    def __init__(self, *, sort_io: bool = False, implicit_ports: bool = False):
+        self.sort_io = sort_io
+        self.implicit_ports = implicit_ports
+
     @override
     def write_output_to(self, target_dir: Path, ctx: BuildContext):
         if ctx.top_module is None:
             raise BuildException("SystemVerilog output requires a top module")
 
-        backend = SystemVerilogBackend(ctx.existing_interfaces)
+        backend = SystemVerilogBackend(
+            ctx.existing_interfaces, sort_io=self.sort_io, implicit_ports=self.implicit_ports
+        )
         repr = backend.represent(ctx.top_module)
         [out] = backend.serialize(repr, combine=True)
 

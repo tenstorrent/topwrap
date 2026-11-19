@@ -54,6 +54,8 @@ class SystemVerilogBackend(Backend[SVOutput]):
         all_pins: bool = False,
         desc_comms: bool = True,
         mod_stubs: bool = False,
+        sort_io: bool = False,
+        implicit_ports: bool = False,
     ) -> None:
         """
         :param all_pins: If True, then all ports in port maps on module instances
@@ -64,12 +66,18 @@ class SystemVerilogBackend(Backend[SVOutput]):
         :param mod_stubs: Additionally generate empty SV module definitions for IR Modules
             in the hierarchy that don't have a design associated (usually meaning they should be
             defined externally). Mainly for debugging purposes.
+        :param sort_io: Sort top-level ports (by interface prefix, direction, name) and
+            internal nets alphabetically.
+        :param implicit_ports: Emit a named port connection whose expression is the
+            port's own identifier as ``.name`` rather than ``.name(name)``.
         """
 
         super().__init__(existing_interfaces)
         self.all_pins = all_pins
         self.desc_comms = desc_comms
         self.mod_stubs = mod_stubs
+        self.sort_io = sort_io
+        self.implicit_ports = implicit_ports
         self.modules = {m._id for m in modules}
 
     @override
@@ -91,7 +99,7 @@ class SystemVerilogBackend(Backend[SVOutput]):
         existing_ifaces_ids = set(self.existing_interfaces)
 
         def _try_append(log: Logic):
-            if log.name is not None and log.name not in pkg_items:
+            if log.name is not None and not log.external and log.name not in pkg_items:
                 pkg_items[log.name] = log
             if isinstance(log, BitStruct):
                 for field in log.fields:
@@ -167,7 +175,9 @@ class SystemVerilogBackend(Backend[SVOutput]):
                     yield BackendOutputInfo(content=file.content, filename=f"{file.name}.sv")
 
     def represent_design(self, des: Design, package_name: Optional[str]) -> SVFile:
-        back = SystemVerilogDesignBackend(package_name, self.all_pins, self.desc_comms)
+        back = SystemVerilogDesignBackend(
+            package_name, self.all_pins, self.desc_comms, self.sort_io, self.implicit_ports
+        )
         out = back.serialize(des)
         return SVFile(content=out, type=SVFileType.MODULE, name=des.parent.id.name)
 

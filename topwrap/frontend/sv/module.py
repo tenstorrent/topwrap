@@ -3453,15 +3453,16 @@ class SystemVerilogSlangParser:
 
     # `SyntaxNode` is a common base type for all CST objects, just like `Symbol`
     # is a base type for all AST objects
-    def _extract_dimensions_cst(self, dim_node: ps.SyntaxNode) -> Iterator[Dimensions]:
-        # `SyntaxNode.SyntaxKind` is a tag of the variant (as if a `SyntaxNode` was a tagged union)
-        # of CST object. Some variants are only available as a kind, while some also have
-        # a dedicated class that inherits from `SyntaxNode`...
-        if dim_node.kind != ps.SyntaxKind.SyntaxList:
-            logger.error(
-                f"Expected dimensions to be a SyntaxList, got: {dim_node.kind} in {dim_node}"
-            )
-            return
+    def _extract_dimensions_cst(self, dim_node: Any) -> Iterator[Dimensions]:
+        # pyslang 11 returns a plain Python list for `.dimensions`; older versions
+        # wrapped it in a SyntaxList SyntaxNode. Both are iterable, but only the
+        # latter has a `.kind` attribute we can validate.
+        if not isinstance(dim_node, list):
+            if dim_node.kind != ps.SyntaxKind.SyntaxList:
+                logger.error(
+                    f"Expected dimensions to be a SyntaxList, got: {dim_node.kind} in {dim_node}"
+                )
+                return
 
         for dim in dim_node:
             if not isinstance(dim, ps.VariableDimensionSyntax) or not isinstance(

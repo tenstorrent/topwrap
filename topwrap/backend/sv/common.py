@@ -4,7 +4,6 @@
 import enum
 import re
 from dataclasses import dataclass
-from functools import reduce
 from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader, Template
@@ -102,24 +101,92 @@ def sv_varname(base: str) -> str:
     Section 5.6.1 - Escaped identifiers
     """
 
-    if not base.startswith("\\"):
-        base = re.sub(r"\s", "_", base)
-        if re.search(r"^[^A-Za-z_]|[^A-Za-z0-9$_]", base) or base in SV_KEYWORDS:
-            base = rf"\{base} "
-    return base[:1023]
+    if _is_valid_sv_identifier_expr(base):
+        return base[:1023]
+    base = re.sub(r"\s", "_", base)
+    if _is_valid_sv_identifier_expr(base):
+        return base[:1023]
+    return rf"\{base} "[:1023]
 
 
-def serialize_type(logic: Logic, indent: int = 0, tld: bool = False) -> str:
+_BARE_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9$_]*")
+_MACRO_REF_RE = re.compile(r"`[A-Za-z_][A-Za-z0-9$_]*")
+
+
+def _is_valid_sv_identifier_expr(name: str) -> bool:
+    """True iff ``name`` is already a valid SV expression in identifier
+    position — i.e. emitting it verbatim where we'd otherwise expect a
+    bare identifier produces well-formed SV.
+
+    Covered shapes:
+      - ``\\escaped_ident `` — SV escaped-identifier form, already wrapped.
+      - ``foo`` / ``foo_123`` — plain identifier.
+      - ``` `MACRO_NAME ``` — preprocessor macro reference. Resolves to
+        whatever the macro expands to, which the parser then re-tokenizes,
+        so it's legal anywhere an identifier is.
+      - ``pkg::name`` (any depth) — package-scoped name. Same reasoning:
+        each segment must be a plain identifier, and ``::`` is the SV
+        namespace-resolution operator.
+
+    Anything else needs the escaped-identifier wrap (``\\name ``).
+    """
+    if not name:
+        return False
+    if name in SV_KEYWORDS:
+        return False
+    if name.startswith("\\"):
+        return True
+    if _BARE_IDENT_RE.fullmatch(name):
+        return True
+    if _MACRO_REF_RE.fullmatch(name):
+        return True
+    if "::" in name and all(_BARE_IDENT_RE.fullmatch(seg) for seg in name.split("::")):
+        return True
+    return False
+
+
+def serialize_type(
+    logic: Logic,
+    indent: int = 0,
+    tld: bool = False,
+    primitive: str = "logic",
+    body_decl: bool = False,
+) -> str:
     """
     Serializes an IR HDL type definition into SV snippet appropriate
-    to use wherever a type is required in the generated code
+    to use wherever a type is required in the generated code.
+
+    ``primitive`` selects the base scalar keyword for unnamed ``Bit``
+    leaves — ``"logic"`` everywhere except inout port declarations, where
+    the SV LRM requires a net type and we pass ``"wire"``. Named typedefs
+    are also prefixed with the non-default primitive (``inout wire
+    struct_t [3:0] foo``).
+
+    ``body_decl`` marks a module-body declaration rather than a port. A
+    named type is declared bare there, ``typedef_name [packed_dim] varname;``:
+    a variable, which a type parameter may be the type of, where Xcelium
+    rejects a net of one (SVNSTP). The packed dimensions sit where the port
+    declaration has them, so the variable and the port it connects to share
+    an identical data type (otherwise VCS raises PCTM "port connection type
+    mismatch").
     """
 
     if logic.name is not None and not tld:
-        return sv_varname(logic.name)
+        # A port's direction keyword, or nothing in a module body, precedes
+        # the name; only a non-default primitive (an inout's `wire`) is
+        # written out.
+        prefix = primitive + " " if primitive != "logic" else ""
+        out = prefix + sv_varname(logic.name)
+        # If the named type also carries array dimensions (e.g. `req_s
+        # [HI:LO]`), append them after the typedef name as
+        # packed dims — matching the port declaration so the connected net
+        # and port share the same data type.
+        if isinstance(logic, LogicArray) and logic.dimensions:
+            out += " " + "".join(f"[{d.upper.value}:{d.lower.value}]" for d in logic.dimensions)
+        return out
 
     if isinstance(logic, Bit):
-        return "logic"
+        return primitive
     elif isinstance(logic, Enum):
         return (
             "enum {\n"
@@ -131,9 +198,9 @@ def serialize_type(logic: Logic, indent: int = 0, tld: bool = False) -> str:
         )
     elif isinstance(logic, LogicArray):
         return (
-            serialize_type(logic.item, indent)
+            serialize_type(logic.item, indent, primitive=primitive)
             + " "
-            + reduce(lambda a, b: f"{a}[{b.upper.value}:{b.lower.value}]", logic.dimensions, "")
+            + "".join(f"[{d.upper.value}:{d.lower.value}]" for d in logic.dimensions)
         )
     elif isinstance(logic, BitStruct):
         if logic.name is None or tld:

@@ -42,10 +42,16 @@ class YamlFrontend(Frontend):
 
     def detect_description_type(self, src: str, filename: str) -> str:
         loaded = yaml.safe_load(src)
-        if any(k in loaded for k in ("signals", "parameters", "ports", "interfaces")):
-            return "ip_core"
-        elif any(k in loaded for k in ("external", "connections", "ips")):
+        # Design-specific fields take priority: a `parameters:` block exists in
+        # both schemas, so we only treat a file as an IP core when none of the
+        # design-only fields are present.
+        if any(
+            k in loaded
+            for k in ("external", "connections", "ips", "interconnects", "hierarchies", "imports")
+        ):
             return "design_description"
+        elif any(k in loaded for k in ("signals", "parameters", "ports", "interfaces")):
+            return "ip_core"
         else:
             raise FrontendParseException(f"{src} is neither an IP Core, nor a Design Description")
 

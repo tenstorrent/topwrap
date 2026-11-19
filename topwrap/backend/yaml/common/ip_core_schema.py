@@ -25,6 +25,7 @@ from topwrap.backend.yaml.common.types import ComplexParameter, StrOrInt, YamlBo
 from topwrap.common_serdes import MarshmallowDataclassExtensions, ext_field
 from topwrap.hdl_parsers_utils import PortDefinition as LegacyPortDefinition
 from topwrap.hdl_parsers_utils import PortDirection as LegacyPortDirection
+from topwrap.model.condition import ConditionalPathFrame
 from topwrap.model.inference.port import PortSelectorT
 from topwrap.model.interface import (
     InterfaceMode,
@@ -42,14 +43,25 @@ class IPCoreComplexSignal(MarshmallowDataclassExtensions):
     default: Optional[StrOrInt] = ext_field(None)
     path: Optional[PortSelectorT] = ext_field(None)
     type: Optional[str] = ext_field(None)
+    #: Optional `ifdef` macro name. When set on a design-level external port,
+    #: the SV backend wraps that port in `` `ifdef <condition> `` so it only
+    #: exists when the macro is defined. Without this field, the port is
+    #: unconditional regardless of any component-port conditions.
+    condition: Optional[str] = ext_field(None)
+    #: Exact outer-to-inner preprocessor branch path. This supersedes
+    #: ``condition`` for nested / elsif / else guarded declarations.
+    condition_path: Optional[Tuple[ConditionalPathFrame, ...]] = ext_field(None)
+    #: Every path the declaration is reachable by, when there is more than
+    #: one -- the same port declared in an ``ifdef`` arm and an ``elsif`` arm
+    #: is reachable either way. Nesting within a path is conjunction, so the
+    #: paths cannot be merged into one; each renders as its own guarded
+    #: declaration. This supersedes ``condition_path``.
+    condition_paths: Optional[Tuple[Tuple[ConditionalPathFrame, ...], ...]] = ext_field(None)
 
     @marshmallow.validates_schema
     def _validate(self, self_obj: Dict[str, Any], **kwargs: Any) -> bool:
         if self_obj["name"] is None and self_obj["path"] is None:
             raise marshmallow.ValidationError("Signal requires either a port name, or a path")
-
-        if self_obj["bound"] is not None and self_obj["type"] is not None:
-            raise marshmallow.ValidationError("Signal requires either a bound or a type, not both")
 
         if isinstance(self_obj["bound"], tuple) and len(self_obj["bound"]) == 0:
             raise marshmallow.ValidationError("Signal dimensions cannot be empty")
@@ -290,6 +302,11 @@ class IPCoreParameterField(marshmallow.fields.Field):
         raise ValueError(f"Unsupported IPCoreParameter value: {value!r}")
 
 
+def param_type(par: IPCoreParameter) -> Optional[str]:
+    """Return the declared SV type of a parameter, or None for an untyped one."""
+    return par.type if isinstance(par, ComplexParameter) else None
+
+
 @marshmallow_dataclass.dataclass(frozen=True)
 class IPCoreClock(MarshmallowDataclassExtensions):
     signal: str
@@ -333,6 +350,7 @@ class IPCoreDescription(MarshmallowDataclassExtensions):
     types: Dict[str, IPCoreType] = ext_field(dict)
     extensions: Dict[str, Any] = ext_field(dict)
     existing_iface_definitions: Set[Identifier] = ext_field(set)
+    conditionals: Dict[str, IPCorePorts] = ext_field(dict)  # {condition_name: IPCorePorts}
 
     Schema: ClassVar[Type[marshmallow.Schema]]
 

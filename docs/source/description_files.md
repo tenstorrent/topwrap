@@ -182,6 +182,153 @@ extensions:
 
 Here, `spelling` is the setting-scope and the key-value pair `{ dictionary: ... }` is the setting-scope's value.
 
+### Conditional compilation and generated structure
+
+The keys below describe designs whose interface or contents depend on preprocessor macros, and instance arrays generated with `genvar` loops.
+Conditions are macro names: `NAME` produces `` `ifdef NAME`` and `!NAME` produces `` `ifndef NAME``.
+
+#### Conditional ports
+
+Ports in `external.ports` accept the same [signal formats](#signals) as IP core descriptions, including `bound`, `type`, `condition` and `condition_path`:
+
+```yaml
+external:
+  ports:
+    in:
+      - clk
+      - {name: data_in, bound: [W-1, 0]}
+      - {name: dbg_in, condition: DEBUG_EN}
+    out:
+      - {name: data_out, bound: [W-1, 0]}
+```
+
+Conditional ports are grouped after the unconditional ones, and the separating comma is placed inside the `` `ifdef`` so the port list stays valid whether or not the macro is defined.
+Connections to an instance port that is itself conditional in the IP core description are wrapped in the same condition.
+
+An IP core description can also group conditional ports under a `conditionals` section, keyed by macro:
+
+```yaml
+conditionals:
+  TRACE_EN:
+    out:
+      - trace
+```
+
+An inout port can be wired to several component ports, optionally connecting each component to a slice of it:
+
+```yaml
+external:
+  ports:
+    inout:
+      - [pad_ctrl, pad]                # one component port, same name
+      - name: bus
+        bound: [3, 0]
+        fanout: [[left, bus], [right, bus]]
+        slices: {left: [1, 0], right: [3, 2]}
+```
+
+#### Condition paths
+
+`condition_path` describes a declaration nested in one or more preprocessor conditionals, from the outermost inwards.
+Each entry is one conditional: the complete list of its branches, and the index of the branch the declaration is in.
+
+```yaml
+# `ifdef A
+#   `ifndef B ... `elsif C <port> `else ... `endif
+# `endif
+condition_path:
+  - branches: [{kind: ifdef, expression: A}]
+    selected: 0
+  - branches:
+      - {kind: ifndef, expression: B}
+      - {kind: elsif, expression: C}
+      - {kind: else}
+    selected: 1
+```
+
+The first branch must be `ifdef` or `ifndef`, the following ones `elsif`, and an `else` branch, if present, must be last.
+
+#### Conditional instances
+
+```yaml
+ips:
+  dbg:
+    file: ips/leaf.yaml
+    ifdef_instance: DEBUG_EN           # wrap the whole instance in `ifdef DEBUG_EN
+  alt:
+    file: ips/leaf.yaml
+    conditional_variants:              # `ifdef FAST_EN leaf_fast alt (...) `else leaf alt (...) `endif
+      - {condition: FAST_EN, module: leaf_fast, ports: [clk, data, result]}
+      - {default: true, module: leaf, ports: [clk, data, result]}
+```
+
+Each variant of `conditional_variants` names the module it instantiates and the ports (and optionally `parameters`) that module has; only those connections are emitted in its branch.
+The variant marked `default: true` becomes the `` `else`` branch and must be last.
+
+#### Instance arrays
+
+`generate_array` instantiates a module in a `genvar` loop:
+
+```yaml
+ips:
+  lanes:
+    file: ips/leaf.yaml
+    generate_array:
+      generate_name: lane              # name of the generate block
+      size: 4                          # loop bound: an integer or a parameter
+      index_var: i                     # genvar name (default: c)
+      module: leaf
+      instance_name: u_leaf
+      parameters: {WIDTH: 8}
+connections:
+  ports:
+    lanes:
+      clk: clk
+      data: "(8)'(i)"                  # expressions may use the loop index
+```
+
+Instead of `module`, the loop body can select a module per iteration with `case` or `if`.
+A block is `{name, instance}`, where `name` names the `begin` block and `instance` has `module`, `name`, `parameters` and, optionally, the `ports` that module has (only those connections are emitted).
+
+```yaml
+    generate_array:
+      generate_name: g
+      size: 2
+      index_var: i
+      case:
+        condition: i
+        cases:
+          0: {name: c0, instance: {module: leaf, name: u0}}
+          1: {name: c1, instance: {module: leaf_fast, name: u1}}
+```
+
+`if` takes a list of branches, each with a `block` and one of `condition` (first branch), `elseif` or `else: true` (last branch):
+
+```yaml
+      if:
+        - {condition: "i == 0", block: {name: first, instance: {module: leaf, name: u_first}}}
+        - {else: true, block: {name: rest, instance: {module: leaf_fast, name: u_rest}}}
+```
+
+#### Additional module content
+
+The following top-level keys add content to the generated module:
+
+ - `parameters` - module parameters (`` #(parameter ...)``).
+ - `localparams` - local parameters. A local parameter used in a port width is declared in the module header, otherwise in the body.
+ - `conditional_parameters` - parameters declared only under a condition: a list of `{condition, parameters}`.
+ - `header_parameter_macros` - verbatim entries placed at the start of the parameter list, such as a macro expanding to parameter declarations.
+ - `imports` - packages imported in the module header (`import pkg::*;`).
+ - `conditional_imports` - a list of `{condition, packages}` imported only under a condition.
+ - `nets` - intermediate nets: `{name, source: [instance, port], fanout: [[instance, port], ...]}`. The net's type is taken from the source port unless `bound` is given; `condition` or `condition_path` guards the declaration, and `primitive` overrides the net kind (e.g. `wire`).
+ - `conditional_assigns` - `assign` statements: a list of `{lhs, rhs, condition}`.
+ - `connection_conditions` - per-instance, per-port conditions for connections: `{instance: {port: condition}}`.
+ - `module_includes` - `` `include`` directives emitted before `endmodule`: a list of `{condition, includes}`.
+ - `prologue`, `epilogue` - verbatim text emitted before `module` and after `endmodule`.
+ - `name_is_expression` - emit the module `name` verbatim, so it may be a macro such as `` `MOD_NAME``.
+
+An IP instance may also set `parameter_macro` (`{name, arguments, condition}`), a macro that supplies its whole parameter list, and `module_name_expression`, emitted verbatim as the instantiated module's name.
+
 ### Hierarchies
 
 Hierarchies allow for creating designs with subgraphs in them. The subgraphs can contain multiple IP cores and other subgraphs, allowing for the creation of nested designs in Topwrap.
@@ -338,8 +485,11 @@ The signal is defined by a YAML object, with the following properties:
  - `bound` (optional) - the bounds of the signal. The signal can be multidimensional.
  - `slice` (optional) - the bounds of the slice bit range (only applicable to interface definitions).
  - `default` (optional) - default value to assign to this port if nothing is connected to it, applicable only to input ports.
- - `type` (optional) - the name of the type (defined in the `types` section) used for this signal
+ - `type` (optional) - the name of the type used for this signal. A name defined in the `types` section refers to that type; any other name is treated as a typedef from an imported SystemVerilog package and is emitted verbatim without a definition
  - `path` (optional) - the path to a field to use as the source for this signal
+ - `condition` (optional) - a preprocessor macro; the port is declared only when it is defined (`` `ifdef``). Prefix the name with `!` for `` `ifndef``.
+ - `condition_path` (optional) - the exact chain of preprocessor branches the declaration sits in, for ports nested in several conditionals or declared in an `` `elsif`` / `` `else`` branch. It supersedes `condition`. See [Condition paths](#condition-paths).
+ - `condition_paths` (optional) - a list of condition paths, for a port declared in more than one branch (e.g. in both the `` `ifdef`` and the `` `elsif`` arm). Each path is rendered as its own guarded declaration. It supersedes `condition_path`.
 
 A signal must have either a `name` or a `path` specified, but not both at once.
 
@@ -348,7 +498,8 @@ For example, a path of `some_port.some_field` describes a signal that uses a sub
 Paths can also describe slices, e.g. `some_port[31:0]` is equivalent to specifying a `name` of `some_port` and a `slice` of `[31, 0]`.
 Paths can use any combination of slicing and field selection operations, e.g. `some_port[3].some_field[1].some_other_field[31:0]`.
 
-A signal may specify `bound` or `type` (or neither for a single bit port), but not both at the same time.
+A signal may specify `bound`, `type`, both, or neither (for a single bit port).
+With both, `type` names an imported typedef and `bound` gives its packed dimensions, e.g. `{name: req, type: req_t, bound: [3, 0]}` becomes `req_t [3:0] req`.
 
 Example port definitions using this format:
 

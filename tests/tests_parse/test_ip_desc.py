@@ -24,6 +24,34 @@ from topwrap.util import get_config
 
 
 class TestIPCoreDescription:
+    def test_nested_condition_path_round_trip(self):
+        data = {
+            "id": {"vendor": "v", "library": "l", "name": "nested"},
+            "signals": {
+                "in": [
+                    {
+                        "name": "tap_mode",
+                        "condition_path": [
+                            {
+                                "branches": [
+                                    {"kind": "ifdef", "expression": "OUTER"},
+                                    {"kind": "else"},
+                                ],
+                                "selected": 1,
+                            }
+                        ],
+                    }
+                ]
+            },
+        }
+        description = IPCoreDescription.from_dict(data)
+        [signal] = description.signals.input
+        assert signal.condition_path[0].selected == 1
+        assert [branch.kind for branch in signal.condition_path[0].branches] == [
+            "ifdef",
+            "else",
+        ]
+
     @pytest.fixture
     def invalid_interface_type_core(self):
         return yaml.safe_load(
@@ -195,10 +223,7 @@ interfaces:
             "parameters": {
                 "param": {
                     "value": [
-                        {
-                            "width": ["Missing data for required field."],
-                            "value": ["Missing data for required field."],
-                        },
+                        {"value": ["Missing data for required field."]},
                         {"_schema": ["Not a valid integer."]},
                         {"_schema": ["Not a valid string."]},
                     ]
@@ -318,3 +343,42 @@ interfaces:
                 )
             },
         )
+
+    def test_conditionals_field(self):
+        # Confirms the optional `conditionals` field on IPCoreDescription parses
+        # into a dict of IPCorePorts keyed by macro name (added in ac68a42).
+        raw = yaml.safe_load(
+            """
+id:
+  vendor: vendor
+  library: libdefault
+  name: cond_core
+conditionals:
+  FEATURE_EN:
+    in:
+      - feature_in
+    out:
+      - feature_out
+  DEBUG:
+    inout:
+      - dbg_pin
+"""
+        )
+        ip = IPCoreDescription.from_dict(raw)
+        assert ip.conditionals == {
+            "FEATURE_EN": IPCorePorts(input={"feature_in"}, output={"feature_out"}, inout=set()),
+            "DEBUG": IPCorePorts(input=set(), output=set(), inout={"dbg_pin"}),
+        }
+
+    def test_conditionals_default_empty(self):
+        # Field is optional; missing → empty dict.
+        raw = yaml.safe_load(
+            """
+id:
+  vendor: vendor
+  library: libdefault
+  name: no_cond
+"""
+        )
+        ip = IPCoreDescription.from_dict(raw)
+        assert ip.conditionals == {}

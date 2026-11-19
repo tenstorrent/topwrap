@@ -197,6 +197,8 @@ class ElaboratableValue:
         match expr:
             case int(v) | str(v):
                 return str(v)
+            case ComplexParameter(val, None):
+                return str(val)
             case ComplexParameter(val, wid):
                 match val:
                     case int():
@@ -345,16 +347,41 @@ class Parameter(ModelBase):
     #: during elaboration, this default will be used.
     default_value: Optional[ElaboratableValue]
 
+    #: When True this is a ``localparam`` (not externally overridable). Its
+    #: placement is decided by use: if its name appears in any port/IO width
+    #: it is emitted in the module header ``#()`` (so ports can reference it),
+    #: otherwise it is emitted in the module body. Plain parameters
+    #: (``is_localparam`` False) are always header ``parameter`` declarations.
+    is_localparam: bool
+
+    #: Optional declared SV type (e.g. an enum/typedef name like
+    #: ``cell_pkg::cell_kind_e``). When set it is emitted before the name so
+    #: the parameter keeps its strong type instead of defaulting to an
+    #: untyped (``logic``-inferred) parameter.
+    type: Optional[str]
+
     def __init__(
-        self, *, name: VariableName, default_value: Optional[ElaboratableValue] = None
+        self,
+        *,
+        name: VariableName,
+        default_value: Optional[ElaboratableValue] = None,
+        is_localparam: bool = False,
+        type: Optional[str] = None,
     ) -> None:
         super().__init__()
         self.name = name
         self.default_value = default_value
+        self.is_localparam = is_localparam
+        self.type = type
 
     def __eq__(self, value: object) -> bool:
         if isinstance(value, Parameter):
-            return self.name == value.name and self.default_value == value.default_value
+            return (
+                self.name == value.name
+                and self.default_value == value.default_value
+                and self.is_localparam == value.is_localparam
+                and self.type == value.type
+            )
         return NotImplemented
 
 

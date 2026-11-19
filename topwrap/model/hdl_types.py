@@ -79,9 +79,16 @@ class Logic(ModelBase, ABC):
     #: Is ``None`` when this represents a top-level type
     parent: Optional[Logic]
 
-    def __init__(self, name: Optional[str] = None) -> None:
+    #: When True the named type is defined in an imported package and
+    #: should NOT be re-emitted as a typedef by the SV backend's package
+    #: collector. Set when an IP-core YAML signal carries a `type:` referring
+    #: to an external typedef (e.g. `resp_s` defined in `bus_pkg`).
+    external: bool
+
+    def __init__(self, name: Optional[str] = None, external: bool = False) -> None:
         super().__init__()
         self.name = name
+        self.external = external
 
     def __eq__(self, value: object) -> bool:
         if isinstance(value, Logic):
@@ -125,7 +132,7 @@ class Bit(Logic):
 
     @override
     def copy(self):
-        return Bit(name=self.name)
+        return Bit(name=self.name, external=self.external)
 
     def __eq__(self, value: object) -> bool:
         if isinstance(value, Bit):
@@ -161,7 +168,10 @@ class LogicArray(Logic, Generic[_ArrayItemOrField]):
     @override
     def copy(self):
         return LogicArray(
-            name=self.name, dimensions=(deepcopy(d) for d in self.dimensions), item=self.item.copy()
+            name=self.name,
+            dimensions=(deepcopy(d) for d in self.dimensions),
+            item=self.item.copy(),
+            external=self.external,
         )
 
     def __init__(
@@ -170,6 +180,7 @@ class LogicArray(Logic, Generic[_ArrayItemOrField]):
         name: Optional[str] = None,
         dimensions: Iterable[Dimensions],
         item: _ArrayItemOrField,
+        external: bool = False,
     ):
         """
         Constructs the array type
@@ -178,7 +189,7 @@ class LogicArray(Logic, Generic[_ArrayItemOrField]):
             E.g. A ``logic[7:0][31:0]`` type has ``[(7:0), (31:0)]`` dimensions.
         """
 
-        super().__init__(name)
+        super().__init__(name, external=external)
         self.dimensions = list(dimensions)
         self.item = item
         set_parent(item, self)
@@ -201,8 +212,14 @@ class LogicArray(Logic, Generic[_ArrayItemOrField]):
 class Bits(LogicArray[Bit]):
     """A multidimensional array of bits"""
 
-    def __init__(self, *, name: Optional[str] = None, dimensions: Iterable[Dimensions]):
-        super().__init__(dimensions=dimensions, item=Bit(), name=name)
+    def __init__(
+        self,
+        *,
+        name: Optional[str] = None,
+        dimensions: Iterable[Dimensions],
+        external: bool = False,
+    ):
+        super().__init__(dimensions=dimensions, item=Bit(), name=name, external=external)
 
 
 class Enum(Bits):

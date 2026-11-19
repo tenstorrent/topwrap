@@ -1,0 +1,13 @@
+id:
+  name: param_sink
+  vendor: vendor
+  library: libdefault
+
+parameters:
+  WIDTH: 8
+
+signals:
+  in:
+    - name: din
+      bound: [WIDTH-1, 0]
+  out: []

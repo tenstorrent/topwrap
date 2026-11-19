@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from examples.ir_examples.modules import axis_streamer, intf_top
+from topwrap.backend.yaml.common.ip_core_schema import IPCorePorts
 from topwrap.frontend.yaml.frontend import YamlFrontend
 from topwrap.frontend.yaml.ip_core import IPCoreDescriptionFrontend
 from topwrap.model.connections import Port, PortDirection, ReferencedPort
@@ -223,3 +224,74 @@ class TestInterface:
         # otherwise be a duplicate was correctly suffixed
         assert mod.ports.find_by_name("intf_inst_rsig1") is not None
         assert mod.ports.find_by_name("intf_inst_rsig1__1") is not None
+
+
+class TestModuleConditionals:
+    def test_default_is_empty(self):
+        mod = Module(id=Identifier(name="m"))
+        assert mod.conditionals == {}
+
+    def test_stored_via_property(self):
+        conds = {"FEATURE_EN": IPCorePorts(input={"feature_in"}, output={"feature_out"})}
+        mod = Module(id=Identifier(name="m"), conditionals=conds)
+        assert mod.conditionals is conds
+        assert mod.conditionals["FEATURE_EN"].input == {"feature_in"}
+        assert mod.conditionals["FEATURE_EN"].output == {"feature_out"}
+
+
+class TestModuleImports:
+    def test_default_is_empty(self):
+        mod = Module(id=Identifier(name="m"))
+        assert mod.imports == []
+
+    def test_stored_via_constructor(self):
+        mod = Module(id=Identifier(name="m"), imports=["pkg_a", "pkg_b"])
+        assert mod.imports == ["pkg_a", "pkg_b"]
+
+    def test_add_import_dedupes(self):
+        mod = Module(id=Identifier(name="m"))
+        mod.add_import("p")
+        mod.add_import("q")
+        mod.add_import("p")  # repeat should not double-up
+        assert mod.imports == ["p", "q"]
+
+
+class TestModulePrologueEpilogue:
+    def test_default_is_none(self):
+        mod = Module(id=Identifier(name="m"))
+        assert mod.prologue is None
+        assert mod.epilogue is None
+
+    def test_stored_via_constructor(self):
+        mod = Module(id=Identifier(name="m"), prologue="// hi", epilogue="// bye")
+        assert mod.prologue == "// hi"
+        assert mod.epilogue == "// bye"
+
+    def test_settable(self):
+        mod = Module(id=Identifier(name="m"))
+        mod.prologue = "// before"
+        mod.epilogue = "// after"
+        assert mod.prologue == "// before"
+        assert mod.epilogue == "// after"
+
+
+class TestModuleIncludes:
+    def test_default_is_empty(self):
+        mod = Module(id=Identifier(name="m"))
+        assert mod.module_includes == []
+
+    def test_stored_via_constructor(self):
+        mod = Module(
+            id=Identifier(name="m"),
+            module_includes=[("ASSERTION_ENABLE", ["rtl/foo.sv"])],
+        )
+        assert mod.module_includes == [("ASSERTION_ENABLE", ["rtl/foo.sv"])]
+
+    def test_add_module_include(self):
+        mod = Module(id=Identifier(name="m"))
+        mod.add_module_include(["a.sv", "b.sv"], "ASSERTION_ENABLE")
+        mod.add_module_include(["c.sv"])
+        assert mod.module_includes == [
+            ("ASSERTION_ENABLE", ["a.sv", "b.sv"]),
+            (None, ["c.sv"]),
+        ]

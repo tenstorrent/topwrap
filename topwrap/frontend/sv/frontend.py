@@ -73,6 +73,10 @@ class SystemVerilogFrontend(Frontend):
         defines: Iterable[str] = (),
     ) -> FrontendParseOutput:
         s_sources = [str(p) for p in sources]
+        if not s_sources:
+            # pyslang >=11 raises if fromFiles is called with an empty list;
+            # older versions returned an empty tree.
+            return FrontendParseOutput(modules=[], interfaces=[])
         inst = self._parser_instance()
         options = None
         inc_dirs = [str(p) for p in include_dirs]

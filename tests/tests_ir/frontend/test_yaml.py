@@ -424,6 +424,866 @@ class TestDesignDescriptionFrontend:
         assert mod.ports[3].name == "gpio$3"
         assert mod.ports[4].name == "gpio$4"
 
+    def test_top_level_parameters_int_and_complex(self):
+        # The design.yaml schema accepts a top-level `parameters:` block; each
+        # entry becomes a Parameter on the parent Module IR.
+        des, _ = DesignDescriptionFrontend().parse_str(
+            """
+parameters:
+  AW: 32
+  DW: 0x40
+  TAG: "8'd5"
+  COMPLEX:
+    width: 16
+    value: 7
+ips: {}
+"""
+        )
+        params = des.parent.parameters
+        assert len(params) == 4
+
+        aw = params.find_by_name_or_error("AW")
+        dw = params.find_by_name_or_error("DW")
+        tag = params.find_by_name_or_error("TAG")
+        cmplx = params.find_by_name_or_error("COMPLEX")
+
+        assert aw.default_value == ElaboratableValue(32)
+        # 0x40 is an int literal in YAML; should land as ElaboratableValue(64).
+        assert dw.default_value == ElaboratableValue(64)
+        # Strings pass through as expression text.
+        assert tag.default_value == ElaboratableValue("8'd5")
+        # Complex (sized) params get rendered as <width>'d<value>.
+        assert cmplx.default_value == param_to_ir_param(ComplexParameter(value=7, width=16))
+
+    def test_top_level_parameters_default_empty(self):
+        # No `parameters:` key → parent Module has no parameters.
+        des, _ = DesignDescriptionFrontend().parse_str(
+            """
+ips: {}
+"""
+        )
+        assert len(des.parent.parameters) == 0
+
+    def test_port_connection_rejects_sv_concatenation(self, caplog):
+        ip = Path("examples/ir_examples/interface/ips/receiver.yaml")
+        des, _ = DesignDescriptionFrontend().parse_str(
+            f"""
+ips:
+  rec:
+    file: file:{ip}
+external:
+  ports:
+    in: [clk_a, clk_b, rst]
+connections:
+  ports:
+    rec:
+      clk: "{{clk_a, clk_b}}"
+      rst: rst
+"""
+        )
+        assert "Inline SystemVerilog concatenations are not supported" in caplog.text
+        assert not any(
+            connection.target.io.name == "clk"
+            for connection in des.connections
+            if hasattr(connection, "target")
+        )
+
+    def test_top_level_parameter_forwarded_to_component(self):
+        # The classic use case: declare a top parameter and forward it down to
+        # an instance's parameter override. The component IP defaults DW to 32;
+        # the forward should override that with the top's `DW` expression.
+        ip_yaml_path = Path("examples/ir_examples/interconnect/ips/wb_passthrough.yaml")
+        des, _ = DesignDescriptionFrontend().parse_str(
+            f"""
+parameters:
+  AW: 32
+  DW: 32
+ips:
+  wb_pass:
+    file: file:{ip_yaml_path}
+    parameters:
+      AW: AW
+      DW: DW
+"""
+        )
+        top_aw = des.parent.parameters.find_by_name_or_error("AW")
+        top_dw = des.parent.parameters.find_by_name_or_error("DW")
+        assert top_aw.default_value == ElaboratableValue(32)
+        assert top_dw.default_value == ElaboratableValue(32)
+
+        wb_pass = des.components.find_by_name("wb_pass")
+        assert wb_pass is not None
+        ip_aw = wb_pass.module.parameters.find_by_name_or_error("AW")
+        ip_dw = wb_pass.module.parameters.find_by_name_or_error("DW")
+        # The instance override carries the *expression* "AW"/"DW" pointing at
+        # the top-level parameter, not the literal default.
+        assert wb_pass.parameters[ip_aw._id] == ElaboratableValue("AW")
+        assert wb_pass.parameters[ip_dw._id] == ElaboratableValue("DW")
+
+    def test_per_instance_distinct_parameter_bindings(self):
+        # REQ-P4: each instance may bind the same submodule parameter to a
+        # different top-level parameter expression.
+        ip_yaml_path = Path("examples/ir_examples/interconnect/ips/wb_passthrough.yaml")
+        des, _ = DesignDescriptionFrontend().parse_str(
+            f"""
+parameters:
+  AW_A: 32
+  AW_B: 64
+  DW: 32
+ips:
+  pass_a:
+    file: file:{ip_yaml_path}
+    parameters:
+      AW: AW_A
+      DW: DW
+  pass_b:
+    file: file:{ip_yaml_path}
+    parameters:
+      AW: AW_B
+      DW: DW
+"""
+        )
+        pass_a = des.components.find_by_name("pass_a")
+        pass_b = des.components.find_by_name("pass_b")
+        assert pass_a is not None and pass_b is not None
+        aw = pass_a.module.parameters.find_by_name_or_error("AW")
+        assert pass_a.parameters[aw._id] == ElaboratableValue("AW_A")
+        assert pass_b.parameters[aw._id] == ElaboratableValue("AW_B")
+
+    def test_localparams_yaml_to_sv(self):
+        from topwrap.backend.sv.backend import SystemVerilogBackend
+
+        ip_yaml_path = Path("examples/ir_examples/wrapper_parameters/ips/param_sink.yaml")
+        des, _ = DesignDescriptionFrontend().parse_str(
+            f"""
+parameters:
+  NUM_DST_INST: 8
+localparams:
+  DST_W__param_sink: (NUM_DST_INST==0)?32'd1:NUM_DST_INST
+external:
+  ports:
+    in:
+      - name: din
+        bound: [DST_W__param_sink-1, 0]
+ips:
+  sink:
+    file: file:{ip_yaml_path}
+    parameters:
+      WIDTH: DST_W__param_sink
+connections:
+  ports:
+    sink:
+      din: din
+"""
+        )
+        lp = des.parent.parameters.find_by_name_or_error("DST_W__param_sink")
+        assert lp.is_localparam
+
+        backend = SystemVerilogBackend(desc_comms=False)
+        [out] = list(backend.serialize(backend.represent(des.parent), combine=True))
+        content = out.content
+
+        header_end = content.index(") (")
+        header = content[:header_end]
+        assert "parameter NUM_DST_INST = 8" in header
+        assert "localparam DST_W__param_sink = (NUM_DST_INST==0)?32'd1:NUM_DST_INST" in header
+        assert "input logic [DST_W__param_sink-1:0] din" in content
+        assert ".WIDTH(DST_W__param_sink)" in content
+
+    def test_sliced_source_port_connection(self):
+        """``connections.ports.<inst>.<port>: [src_inst, src_port, upper,
+        lower]`` is the 4-tuple form of a port connection's source ref.
+        It bit-selects the source so the wired-up signal is
+        ``src_inst.src_port[upper:lower]``. The frontend should attach a
+        ``LogicBitSelect`` to the resulting source ReferencedPort's
+        select, with both bounds preserved verbatim (symbolic strings
+        survive)."""
+        from topwrap.model.connections import PortConnection
+        from topwrap.model.hdl_types import LogicBitSelect
+
+        lfsr_yaml = Path("examples/ir_examples/simple/ips/lfsr_gen.yaml")
+        mux_yaml = Path("examples/ir_examples/simple/ips/2mux.yaml")
+        des, _ = DesignDescriptionFrontend().parse_str(
+            f"""
+ips:
+  src:
+    file: file:{lfsr_yaml}
+  sink:
+    file: file:{mux_yaml}
+connections:
+  ports:
+    sink:
+      gen1: [src, gen_out, 15, 0]
+      gen2: [src, gen_out, 'WIDTH-1', 0]
+"""
+        )
+
+        # Two PortConnections, one literal-bound, one symbolic-bound.
+        conns = [c for c in des.connections if isinstance(c, PortConnection)]
+        by_target = {c.target.io.name: c for c in conns}
+
+        literal = by_target["gen1"]
+        assert literal.source.instance is not None
+        assert literal.source.instance.name == "src"
+        assert literal.source.io.name == "gen_out"
+        assert len(literal.source.select.ops) == 1
+        assert isinstance(literal.source.select.ops[0], LogicBitSelect)
+        sel = literal.source.select.ops[0].slice
+        assert sel.upper == ElaboratableValue(15)
+        assert sel.lower == ElaboratableValue(0)
+
+        symbolic = by_target["gen2"]
+        assert len(symbolic.source.select.ops) == 1
+        sym_sel = symbolic.source.select.ops[0].slice
+        # Symbolic bounds round-trip through ``ElaboratableValue("WIDTH-1")``
+        # without being resolved.
+        assert sym_sel.upper == ElaboratableValue("WIDTH-1")
+        assert sym_sel.lower == ElaboratableValue(0)
+
+    def test_unsliced_port_connection_has_no_select_ops(self):
+        """Sanity check: the 2-tuple ``[src_inst, src_port]`` form
+        (the existing full-port reference) must still produce a
+        ReferencedPort with an EMPTY select.ops — adding the 4-tuple
+        branch shouldn't have leaked a stray slice onto the unsliced
+        path."""
+        from topwrap.model.connections import PortConnection
+
+        lfsr_yaml = Path("examples/ir_examples/simple/ips/lfsr_gen.yaml")
+        mux_yaml = Path("examples/ir_examples/simple/ips/2mux.yaml")
+        des, _ = DesignDescriptionFrontend().parse_str(
+            f"""
+ips:
+  src:
+    file: file:{lfsr_yaml}
+  sink:
+    file: file:{mux_yaml}
+connections:
+  ports:
+    sink:
+      gen1: [src, gen_out]
+"""
+        )
+
+        conn = next(
+            c
+            for c in des.connections
+            if isinstance(c, PortConnection) and c.target.io.name == "gen1"
+        )
+        assert conn.source.select.ops == []
+
+    def test_sliced_target_port_connection(self):
+        from topwrap.model.connections import PortConnection
+        from topwrap.model.hdl_types import LogicBitSelect
+
+        lfsr_yaml = Path("examples/ir_examples/simple/ips/lfsr_gen.yaml")
+        mux_yaml = Path("examples/ir_examples/simple/ips/2mux.yaml")
+        des, _ = DesignDescriptionFrontend().parse_str(
+            f"""
+ips:
+  src:
+    file: file:{lfsr_yaml}
+  sink:
+    file: file:{mux_yaml}
+connections:
+  ports:
+    sink:
+      "gen1[15:0]": [src, gen_out, 15, 0]
+      "gen1[31:16]": [src, gen_out, 31, 16]
+"""
+        )
+
+        conns = [
+            connection
+            for connection in des.connections
+            if isinstance(connection, PortConnection) and connection.target.io.name == "gen1"
+        ]
+        assert len(conns) == 2
+        bounds = [
+            (
+                connection.target.select.ops[0].slice.upper,
+                connection.target.select.ops[0].slice.lower,
+            )
+            for connection in conns
+        ]
+        assert all(
+            isinstance(connection.target.select.ops[0], LogicBitSelect) for connection in conns
+        )
+        assert (ElaboratableValue("15"), ElaboratableValue("0")) in bounds
+        assert (ElaboratableValue("31"), ElaboratableValue("16")) in bounds
+
+    def test_generate_array_index_expression_connection(self):
+        from topwrap.model.connections import ConstantConnection
+
+        mux_yaml = Path("examples/ir_examples/simple/ips/2mux.yaml")
+        des, _ = DesignDescriptionFrontend().parse_str(
+            f"""
+ips:
+  sink:
+    file: file:{mux_yaml}
+    generate_array:
+      generate_name: sinks
+      size: 4
+      index_var: k
+      module: sink
+      instance_name: sink
+connections:
+  ports:
+    sink:
+      gen1: "(1)'(k)"
+"""
+        )
+
+        conns = [
+            connection
+            for connection in des.connections
+            if isinstance(connection, ConstantConnection) and connection.target.io.name == "gen1"
+        ]
+        assert len(conns) == 1
+        assert conns[0].source == ElaboratableValue("(1)'(k)")
+
+    def test_single_bit_target_slice_infers_scalar_external(self):
+        mux_yaml = Path("examples/ir_examples/simple/ips/2mux.yaml")
+        des, _ = DesignDescriptionFrontend().parse_str(
+            f"""
+ips:
+  sink:
+    file: file:{mux_yaml}
+external:
+  ports:
+    in: [clk]
+connections:
+  ports:
+    sink:
+      "gen1[0]": clk
+"""
+        )
+
+        clk = des.parent.ios.find_by_name("clk")
+        assert clk is not None
+        assert clk.type == Bit()
+
+    def test_typed_external_ports_bare_string_is_scalar(self):
+        # Backward compat: a bare-string external port is still a 1-bit Bit().
+        des, _ = DesignDescriptionFrontend().parse_str(
+            """
+external:
+  ports:
+    in: [clk, rst]
+ips: {}
+"""
+        )
+        clk = des.parent.ports.find_by_name_or_error("clk")
+        rst = des.parent.ports.find_by_name_or_error("rst")
+        assert isinstance(clk.type, Bit)
+        assert isinstance(rst.type, Bit)
+        assert clk.direction is PortDirection.IN
+        assert rst.direction is PortDirection.IN
+
+    def test_typed_external_ports_tuple_form(self):
+        # `[addr, 31, 0]` → 32-bit vector via the same Signal tuple form that
+        # IPCoreDescription.signals already accepts.
+        des, _ = DesignDescriptionFrontend().parse_str(
+            """
+external:
+  ports:
+    in:
+      - clk
+      - [addr, 31, 0]
+    out:
+      - [data, 63, 0]
+ips: {}
+"""
+        )
+        clk = des.parent.ports.find_by_name_or_error("clk")
+        addr = des.parent.ports.find_by_name_or_error("addr")
+        data = des.parent.ports.find_by_name_or_error("data")
+        assert isinstance(clk.type, Bit)
+        assert isinstance(addr.type, Bits)
+        assert addr.type.dimensions[0].upper == ElaboratableValue(31)
+        assert addr.type.dimensions[0].lower == ElaboratableValue(0)
+        assert isinstance(data.type, Bits)
+        assert data.type.dimensions[0].upper == ElaboratableValue(63)
+        assert data.direction is PortDirection.OUT
+
+    def test_typed_external_ports_complex_dict_form(self):
+        # Dict form with `bound:` matches IPCoreComplexSignal.
+        des, _ = DesignDescriptionFrontend().parse_str(
+            """
+external:
+  ports:
+    in:
+      - name: payload
+        bound: [127, 0]
+ips: {}
+"""
+        )
+        payload = des.parent.ports.find_by_name_or_error("payload")
+        assert isinstance(payload.type, Bits)
+        assert payload.type.dimensions[0].upper == ElaboratableValue(127)
+        assert payload.type.dimensions[0].lower == ElaboratableValue(0)
+
+    def test_typed_external_ports_multi_dim_bound(self):
+        # Multi-dim form: `bound:` is a list of pairs. Each pair becomes
+        # one ``Dimensions`` entry on the resulting ``Bits.dimensions``.
+        des, _ = DesignDescriptionFrontend().parse_str(
+            """
+external:
+  ports:
+    in:
+      - name: matrix
+        bound:
+          - [3, 0]
+          - [7, 0]
+ips: {}
+"""
+        )
+        m = des.parent.ports.find_by_name_or_error("matrix")
+        assert isinstance(m.type, Bits)
+        assert len(m.type.dimensions) == 2
+        assert m.type.dimensions[0].upper == ElaboratableValue(3)
+        assert m.type.dimensions[0].lower == ElaboratableValue(0)
+        assert m.type.dimensions[1].upper == ElaboratableValue(7)
+        assert m.type.dimensions[1].lower == ElaboratableValue(0)
+
+    def test_imports_default_empty(self):
+        # No `imports:` key → module has none and the SV header carries none.
+        from topwrap.backend.sv.backend import SystemVerilogBackend
+
+        des, _ = DesignDescriptionFrontend().parse_str(
+            """
+ips: {}
+"""
+        )
+        assert des.parent.imports == []
+        backend = SystemVerilogBackend(desc_comms=False)
+        [out] = backend.serialize(backend.represent(des.parent), combine=True)
+        # Bare module header — no `import` statements.
+        assert "import " not in out.content.split("(", 1)[0]
+
+    def test_imports_render_in_module_header(self):
+        # Declare two packages in design.yaml; both end up in the module
+        # header in order.
+        from topwrap.backend.sv.backend import SystemVerilogBackend
+
+        des, _ = DesignDescriptionFrontend().parse_str(
+            """
+imports:
+  - my_pkg
+  - other_pkg
+ips: {}
+"""
+        )
+        assert des.parent.imports == ["my_pkg", "other_pkg"]
+        backend = SystemVerilogBackend(desc_comms=False)
+        [out] = backend.serialize(backend.represent(des.parent), combine=True)
+        header = out.content.split("(", 1)[0]
+        assert "import my_pkg::*;" in header
+        assert "import other_pkg::*;" in header
+        assert header.index("my_pkg") < header.index("other_pkg")
+
+    def test_imports_dedupe_with_package_name(self):
+        # `SystemVerilogDesignBackend` carries an auto-generated `package_name`
+        # for shared type definitions. If a design.yaml `imports:` entry has
+        # the same name, render it only once.
+        from topwrap.backend.sv.design import SystemVerilogDesignBackend
+
+        des, _ = DesignDescriptionFrontend().parse_str(
+            """
+imports:
+  - shared_pkg
+  - extra_pkg
+ips: {}
+"""
+        )
+        des.update_interconnects_from_memory_maps()
+        back = SystemVerilogDesignBackend(
+            package_name="shared_pkg", all_pins=False, desc_comms=False
+        )
+        rendered = back.serialize(des.parent.design)
+        # shared_pkg appears exactly once even though both sources mention it,
+        # and the explicit extra_pkg still lands.
+        assert rendered.count("import shared_pkg::*;") == 1
+        assert "import extra_pkg::*;" in rendered
+
+    def test_header_parameter_macros_lead_the_parameter_list(self):
+        # A macro expanding to parameter declarations cannot be a Parameter,
+        # so it is carried verbatim and separated from the declared entries.
+        from topwrap.backend.sv.backend import SystemVerilogBackend
+
+        des, _ = DesignDescriptionFrontend().parse_str(
+            """
+header_parameter_macros:
+  - "`CORE_PARAM_PORTS_DEFAULT(`CORE_FLAVOR_PKG)"
+  - "`MS_PARAM_PORTS_DEFAULT(`MS_FLAVOR_PKG)"
+parameters:
+  WIDTH: 8
+ips: {}
+"""
+        )
+        assert des.parent.header_parameter_macros == [
+            "`CORE_PARAM_PORTS_DEFAULT(`CORE_FLAVOR_PKG)",
+            "`MS_PARAM_PORTS_DEFAULT(`MS_FLAVOR_PKG)",
+        ]
+        backend = SystemVerilogBackend(desc_comms=False)
+        [out] = backend.serialize(backend.represent(des.parent), combine=True)
+        header = " ".join(out.content.split(") (", 1)[0].split())
+        assert (
+            "#( `CORE_PARAM_PORTS_DEFAULT(`CORE_FLAVOR_PKG), "
+            "`MS_PARAM_PORTS_DEFAULT(`MS_FLAVOR_PKG), parameter"
+        ) in header
+
+    def test_header_parameter_macros_alone_open_a_parameter_list(self):
+        from topwrap.backend.sv.backend import SystemVerilogBackend
+
+        des, _ = DesignDescriptionFrontend().parse_str(
+            """
+header_parameter_macros:
+  - "`P_PARAM_PORTS"
+ips: {}
+"""
+        )
+        backend = SystemVerilogBackend(desc_comms=False)
+        [out] = backend.serialize(backend.represent(des.parent), combine=True)
+        assert " ".join(out.content.split()).count("#( `P_PARAM_PORTS )") == 1
+
+    def test_prologue_epilogue_default_absent(self):
+        # No `prologue:` or `epilogue:` keys → nothing extra wraps the SV.
+        from topwrap.backend.sv.backend import SystemVerilogBackend
+
+        des, _ = DesignDescriptionFrontend().parse_str(
+            """
+ips: {}
+"""
+        )
+        assert des.parent.prologue is None
+        assert des.parent.epilogue is None
+        backend = SystemVerilogBackend(desc_comms=False)
+        [out] = backend.serialize(backend.represent(des.parent), combine=True)
+        # SV starts with `module …` (no header text before it) and ends right
+        # at endmodule.
+        assert out.content.lstrip().startswith("module ")
+        assert out.content.rstrip().endswith("endmodule")
+
+    def test_prologue_renders_before_module(self):
+        # `prologue:` is verbatim SV text emitted before the module declaration.
+        from topwrap.backend.sv.backend import SystemVerilogBackend
+
+        des, _ = DesignDescriptionFrontend().parse_str(
+            """
+prologue: |
+  // BEFORE_MARKER
+  `define FOO 1
+ips: {}
+"""
+        )
+        assert "BEFORE_MARKER" in des.parent.prologue
+        backend = SystemVerilogBackend(desc_comms=False)
+        [out] = backend.serialize(backend.represent(des.parent), combine=True)
+        assert out.content.index("BEFORE_MARKER") < out.content.index("module ")
+        assert "`define FOO 1" in out.content
+
+    def test_epilogue_renders_after_endmodule(self):
+        # `epilogue:` is verbatim SV text emitted after the closing endmodule.
+        from topwrap.backend.sv.backend import SystemVerilogBackend
+
+        des, _ = DesignDescriptionFrontend().parse_str(
+            """
+epilogue: |
+  // Local Variables:
+  // verilog-library-extensions:(".sv")
+  // End:
+ips: {}
+"""
+        )
+        assert "Local Variables" in des.parent.epilogue
+        backend = SystemVerilogBackend(desc_comms=False)
+        [out] = backend.serialize(backend.represent(des.parent), combine=True)
+        assert out.content.index("endmodule") < out.content.index("Local Variables")
+        assert "verilog-library-extensions" in out.content
+
+    def test_module_includes_default_absent(self):
+        from topwrap.backend.sv.backend import SystemVerilogBackend
+
+        des, _ = DesignDescriptionFrontend().parse_str(
+            """
+ips: {}
+"""
+        )
+        assert des.parent.module_includes == []
+        backend = SystemVerilogBackend(desc_comms=False)
+        [out] = backend.serialize(backend.represent(des.parent), combine=True)
+        assert "`include" not in out.content
+
+    def test_module_includes_conditional_renders_before_endmodule(self):
+        from topwrap.backend.sv.backend import SystemVerilogBackend
+
+        des, _ = DesignDescriptionFrontend().parse_str(
+            """
+module_includes:
+  - condition: ASSERTION_ENABLE
+    includes:
+      - rtl/gen_files/foo_assertions.sv
+      - rtl/gen_files/bar_assertions.sv
+ips: {}
+"""
+        )
+        assert des.parent.module_includes == [
+            (
+                "ASSERTION_ENABLE",
+                ["rtl/gen_files/foo_assertions.sv", "rtl/gen_files/bar_assertions.sv"],
+            )
+        ]
+        backend = SystemVerilogBackend(desc_comms=False)
+        [out] = backend.serialize(backend.represent(des.parent), combine=True)
+        assert "`ifdef ASSERTION_ENABLE" in out.content
+        assert '`include "rtl/gen_files/foo_assertions.sv"' in out.content
+        assert '`include "rtl/gen_files/bar_assertions.sv"' in out.content
+        assert out.content.index("foo_assertions.sv") < out.content.index("endmodule")
+
+    def test_module_includes_unconditional(self):
+        from topwrap.backend.sv.backend import SystemVerilogBackend
+
+        des, _ = DesignDescriptionFrontend().parse_str(
+            """
+module_includes:
+  - includes:
+      - rtl/common_defs.vh
+ips: {}
+"""
+        )
+        assert des.parent.module_includes == [(None, ["rtl/common_defs.vh"])]
+        backend = SystemVerilogBackend(desc_comms=False)
+        [out] = backend.serialize(backend.represent(des.parent), combine=True)
+        assert "`ifdef" not in out.content
+        assert '`include "rtl/common_defs.vh"' in out.content
+        assert out.content.index("common_defs.vh") < out.content.index("endmodule")
+
+    def test_inout_legacy_form_single_fanout(self):
+        # Backward compat: a legacy `[comp, port]` entry under inout still
+        # produces a single external inout wired to one component.
+        ip = Path("examples/ir_examples/interface/ips/receiver.yaml")
+        des, _ = DesignDescriptionFrontend().parse_str(
+            f"""
+ips:
+  rec:
+    file: file:{ip}
+external:
+  ports:
+    inout:
+      - [rec, ext]
+"""
+        )
+        ext = des.parent.ports.find_by_name_or_error("ext")
+        assert ext.direction is PortDirection.INOUT
+        # exactly one connection touches the external port
+        targets = [
+            c
+            for c in des.connections
+            if isinstance(c, type(des.connections[0]))
+            and getattr(c, "target", None) is not None
+            and getattr(c.target, "io", None) is ext
+        ]
+        assert len(targets) == 1
+
+    def test_inout_fanout_renders_in_sv(self):
+        # End-to-end: the SV backend produces a `.ext(pad)` connection on each
+        # fan-out instance from a single declared external `pad`.
+        from topwrap.backend.sv.backend import SystemVerilogBackend
+
+        ip = Path("examples/ir_examples/interface/ips/receiver.yaml")
+        des, _ = DesignDescriptionFrontend().parse_str(
+            f"""
+ips:
+  rec1:
+    file: file:{ip}
+  rec2:
+    file: file:{ip}
+external:
+  ports:
+    in: [clk, rst]
+    inout:
+      - name: pad
+        fanout:
+          - [rec1, ext]
+          - [rec2, ext]
+        bound: [31, 0]
+connections:
+  ports:
+    rec1:
+      clk: clk
+      rst: rst
+    rec2:
+      clk: clk
+      rst: rst
+"""
+        )
+        des.update_interconnects_from_memory_maps()
+        backend = SystemVerilogBackend(desc_comms=False)
+        [out] = backend.serialize(backend.represent(des.parent), combine=True)
+        # The external pad shows up in the top header as a 32-bit inout
+        # with `wire` (the SV LRM-mandated net type for inouts), not `logic`.
+        assert "inout wire [31:0] pad" in out.content
+        # The fanout is rendered as port-map entries on each component
+        # instance, not as `assign` statements (which aren't valid for
+        # inouts).
+        assert ".ext(pad)" in out.content
+        assert "assign rec1.ext = pad;" not in out.content
+        assert "assign rec2.ext = pad;" not in out.content
+
+    def test_inout_fanout_dict_form_wires_multiple_components(self):
+        # Dict form: a single top-level inout port named `pad` fans out to
+        # both `rec1.ext` and `rec2.ext`. The IR ends up with one external
+        # Port and two PortConnections.
+        ip = Path("examples/ir_examples/interface/ips/receiver.yaml")
+        des, _ = DesignDescriptionFrontend().parse_str(
+            f"""
+ips:
+  rec1:
+    file: file:{ip}
+  rec2:
+    file: file:{ip}
+external:
+  ports:
+    inout:
+      - name: pad
+        fanout:
+          - [rec1, ext]
+          - [rec2, ext]
+        bound: [31, 0]
+"""
+        )
+        pad = des.parent.ports.find_by_name_or_error("pad")
+        assert pad.direction is PortDirection.INOUT
+        # bound on the YAML drove the explicit type.
+        assert isinstance(pad.type, Bits)
+        assert pad.type.dimensions[0].upper == ElaboratableValue(31)
+
+        # Two PortConnections target the external pad — one per fanout entry.
+        touching = [
+            c
+            for c in des.connections
+            if getattr(c, "target", None) is not None and getattr(c.target, "io", None) is pad
+        ]
+        assert len(touching) == 2
+        comp_names = {c.source.instance.name for c in touching}
+        assert comp_names == {"rec1", "rec2"}
+
+    def test_inout_per_fanout_slicing(self):
+        # Per-component slicing via the `slices:` map on DesignInoutFanout —
+        # rec1 sees pad[15:0], rec2 sees pad[31:16].
+        from topwrap.backend.sv.backend import SystemVerilogBackend
+
+        ip = Path("examples/ir_examples/interface/ips/receiver.yaml")
+        des, _ = DesignDescriptionFrontend().parse_str(
+            f"""
+ips:
+  rec1:
+    file: file:{ip}
+  rec2:
+    file: file:{ip}
+external:
+  ports:
+    in: [clk, rst]
+    inout:
+      - name: pad
+        fanout:
+          - [rec1, ext]
+          - [rec2, ext]
+        bound: [31, 0]
+        slices:
+          rec1: [15, 0]
+          rec2: [31, 16]
+connections:
+  ports:
+    rec1:
+      clk: clk
+      rst: rst
+    rec2:
+      clk: clk
+      rst: rst
+"""
+        )
+        des.update_interconnects_from_memory_maps()
+        backend = SystemVerilogBackend(desc_comms=False)
+        [out] = backend.serialize(backend.represent(des.parent), combine=True)
+        # Top-level inout declared once at full 32-bit width.
+        assert "inout wire [31:0] pad" in out.content
+        # Each component port-maps to its slice of the external inout.
+        assert ".ext(pad[15:0])" in out.content
+        assert ".ext(pad[31:16])" in out.content
+
+    def test_typed_external_port_overrides_inferred_type(self):
+        # Even when the external is wired to an inner port (which would
+        # normally drive the type via inference), the explicit declaration on
+        # the design wins.
+        ip_yaml_path = Path("examples/ir_examples/interconnect/ips/wb_passthrough.yaml")
+        des, _ = DesignDescriptionFrontend().parse_str(
+            f"""
+parameters:
+  AW: 64
+  DW: 64
+external:
+  ports:
+    in:
+      - [i_adr, 7, 0]   # narrower than the inner port's AW-1:0
+ips:
+  wb_pass:
+    file: file:{ip_yaml_path}
+    parameters:
+      AW: AW
+      DW: DW
+connections:
+  ports:
+    wb_pass:
+      i_adr: i_adr
+"""
+        )
+        i_adr = des.parent.ports.find_by_name_or_error("i_adr")
+        assert isinstance(i_adr.type, Bits)
+        # 7:0 from the design.yaml override, not AW-1:0 from the inner port.
+        assert i_adr.type.dimensions[0].upper == ElaboratableValue(7)
+        assert i_adr.type.dimensions[0].lower == ElaboratableValue(0)
+
+    def test_promoted_external_ports_preserve_inferred_type_and_bounds(self, tmp_path):
+        """Bare external names inherit the connected child port's complete type."""
+        ip_yaml = tmp_path / "typed_leaf.yaml"
+        ip_yaml.write_text(
+            """
+id:
+  vendor: test
+  library: test
+  name: typed_leaf
+signals:
+  in:
+    - {name: typed_req, type: req_t}
+    - {name: vector_req, bound: [7, 0]}
+"""
+        )
+        des, _ = DesignDescriptionFrontend().parse_str(
+            f"""
+external:
+  ports:
+    in: [typed_req, vector_req]
+ips:
+  leaf:
+    file: file:{ip_yaml}
+connections:
+  ports:
+    leaf:
+      typed_req: typed_req
+      vector_req: vector_req
+"""
+        )
+
+        typed_req = des.parent.ports.find_by_name_or_error("typed_req")
+        vector_req = des.parent.ports.find_by_name_or_error("vector_req")
+        assert isinstance(typed_req.type, Bit)
+        assert typed_req.type.name == "req_t"
+        assert isinstance(vector_req.type, Bits)
+        assert vector_req.type.dimensions == [
+            Dimensions(upper=ElaboratableValue(7), lower=ElaboratableValue(0))
+        ]
+
 
 class TestIPCoreDescriptionFrontend:
     @pytest.mark.parametrize("signal", ["matrix", "{name: matrix}"])
@@ -653,7 +1513,7 @@ class TestIPCoreDescriptionFrontend:
             Dimensions(upper=ElaboratableValue(1), lower=ElaboratableValue(0))
         ]
 
-    def test_bad_port_type(self):
+    def test_undeclared_port_type_is_external_typedef(self):
         ip = """
         id:
           library: libdefault
@@ -662,10 +1522,15 @@ class TestIPCoreDescriptionFrontend:
         signals:
           in:
             - {name: foo, type: some_type}
+            - {name: bar, type: other_type, bound: [7, 0]}
         """
 
-        with pytest.raises(IPCoreDescriptionFrontendException, match="references unknown type"):
-            IPCoreDescriptionFrontend().parse_str(ip)
+        mod = IPCoreDescriptionFrontend().parse_str(ip)
+        foo = mod.ports.find_by_name_or_error("foo")
+        bar = mod.ports.find_by_name_or_error("bar")
+        assert foo.type.name == "some_type" and foo.type.external
+        assert bar.type.name == "other_type" and bar.type.external
+        assert bar.type.dimensions[0].upper == ElaboratableValue(7)
 
     def test_intf_signal_path(self):
         ip = """

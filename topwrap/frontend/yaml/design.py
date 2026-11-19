@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import logging
+import re
 from dataclasses import asdict
 from pathlib import Path
 from typing import Dict, Iterable, Mapping, Optional, Union
@@ -10,10 +11,14 @@ import yaml
 
 from topwrap import library
 from topwrap.backend.kpm.common import Positions
-from topwrap.backend.yaml.common.ip_core_schema import param_to_ir_param
+from topwrap.backend.yaml.common.ip_core_schema import (
+    IPCoreComplexSignal,
+    param_to_ir_param,
+    param_type,
+)
 from topwrap.frontend.yaml.design_schema import (
     DesignDescription,
-    DesignExternalPortDefinition,
+    DesignInoutFanout,
     DesignIP,
     DesignNodePosition,
     DesignPositionDefinition,
@@ -38,7 +43,14 @@ from topwrap.model.connections import (
     ResetPolarity,
 )
 from topwrap.model.design import ClockDomain, Design, ModuleInstance, ResetDomain
-from topwrap.model.hdl_types import Bit, Bits, Dimensions, ElabvalueEvaluator
+from topwrap.model.hdl_types import (
+    Bit,
+    Dimensions,
+    ElabvalueEvaluator,
+    Logic,
+    LogicBitSelect,
+    LogicSelect,
+)
 from topwrap.model.interconnect import Interconnect
 from topwrap.model.interface import Interface, InterfaceMode
 from topwrap.model.memory_map import MemoryMap as IRMemoryMap
@@ -49,6 +61,7 @@ from topwrap.model.misc import (
     FileReference,
     Identifier,
     ObjectId,
+    Parameter,
 )
 from topwrap.model.module import Module
 from topwrap.plugin.base import (
@@ -59,6 +72,22 @@ from topwrap.plugin.base import (
 from topwrap.resource_field import RepoReferenceHandler
 
 logger = logging.getLogger(__name__)
+
+
+# Matches SV unsized (`'0`, `'1`, `'x`, `'z`) and sized (`8'h3F`, `12'd255`,
+# `16'b1010`) integer/state literals. We use this to recognize string-valued
+# `connections.ports.<inst>.<port>` entries as constant ties rather than
+# (failed) external-port lookups. Whitespace is allowed between the size and
+# the apostrophe, matching the SV LRM.
+_SV_LITERAL_RE = re.compile(
+    r"^\s*(?:\d[\d_]*\s*)?'\s*[sS]?[bBoOhHdDxXzZ01]\s*[0-9a-fA-F_xXzZ?]*\s*$"
+)
+_BARE_EXTERNAL_SLICE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_$]*)(\[[^\]]+\])$")
+_PORT_SLICE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_$]*)\[([^:\]]+)(?::([^\]]+))?\]$")
+
+
+def _is_sv_literal(ref: str) -> bool:
+    return bool(_SV_LITERAL_RE.match(ref))
 
 
 class DesignDescriptionFrontendException(Exception):
@@ -169,52 +198,109 @@ class DesignDescriptionFrontend:
                     f"IP '{cname}' uses generator '{ip.generate.provider}', "
                     "which is not provided by any installed plugin"
                 )
-            design.add_component(ModuleInstance(name=cname, module=cmod))
+            design.add_component(
+                ModuleInstance(
+                    name=cname,
+                    module=cmod,
+                    generate_array=ip.generate_array,
+                    condition=ip.ifdef_instance,
+                    conditional_variants=ip.conditional_variants,
+                    module_name_expression=ip.module_name_expression,
+                    parameter_macro=(
+                        None
+                        if ip.parameter_macro is None
+                        else (
+                            ip.parameter_macro.name,
+                            tuple(ip.parameter_macro.arguments),
+                            ip.parameter_macro.condition,
+                        )
+                    ),
+                )
+            )
 
         # Parse hierarchical design descriptions as more components
         for hname, hdesc in desc.hierarchies.items():
             parsed, _ = self._parse_hier(source, hdesc, hname)
             design.add_component(ModuleInstance(name=hname, module=parsed.parent))
 
-    # Parse external port names and determine if they are multidimensional
-    def _external_decl_name(self, decl: str | DesignExternalPortDefinition) -> str:
-        return decl if isinstance(decl, str) else decl.name
-
-    def _external_decl_type(self, decl: DesignExternalPortDefinition):
-        if len(decl.bound) == 0:
-            return Bit()
-        return Bits(
-            dimensions=[
-                Dimensions(ElaboratableValue(upper), ElaboratableValue(lower))
-                for upper, lower in decl.bound
-            ]
-        )
-
     def _parse_ports(
         self, desc: DesignDescription, mod: Module
-    ) -> dict[str, tuple[PortDirection, bool]]:
-        declared_exts = dict[str, tuple[PortDirection, bool]]()
-        for port, group in ((True, desc.external.ports), (False, desc.external.interfaces)):
+    ) -> dict[
+        str,
+        tuple[
+            PortDirection,
+            bool,
+            Optional[Logic],
+            Optional[str],
+            object,
+            list,
+        ],
+    ]:
+        # The third tuple slot is the user-declared port type (None when only a
+        # bare name was given; in that case we still fall back to inferring the
+        # type from the inner port the external is connected to, preserving the
+        # pre-typed-externals behaviour). The fourth slot is the optional
+        # ifdef condition macro from `condition:` on the design-level Signal.
+        declared_exts = dict[
+            str,
+            tuple[
+                PortDirection,
+                bool,
+                Optional[Logic],
+                Optional[str],
+                object,
+                list,
+            ],
+        ]()
+        for is_port, group in ((True, desc.external.ports), (False, desc.external.interfaces)):
             for dir, decls in ((PortDirection.IN, group.input), (PortDirection.OUT, group.output)):
                 for d in decls:
-                    name = self._external_decl_name(d) if port else d
-                    if name in declared_exts:
-                        logger.warning(f"Skipping duplicated external IO: '{name}'")
-                        continue
-
-                    if port and isinstance(d, DesignExternalPortDefinition):
-                        mod.add_port(
-                            Port(name=name, direction=dir, type=self._external_decl_type(d))
+                    if is_port:
+                        name, type, _, _ = IPCoreDescriptionFrontend.signal_shape(d)
+                        explicit_type = None if isinstance(d, str) else type
+                        condition = d.condition if isinstance(d, IPCoreComplexSignal) else None
+                        condition_path = (
+                            d.condition_path if isinstance(d, IPCoreComplexSignal) else None
                         )
-
-                    declared_exts[name] = (dir, port)
+                        # A declaration reachable several ways carries a path
+                        # per way; the first stands as the port's own so the
+                        # single-path case is unchanged.
+                        condition_paths = (
+                            d.condition_paths if isinstance(d, IPCoreComplexSignal) else None
+                        )
+                        if condition_paths:
+                            condition_path = condition_paths[0]
+                    else:
+                        name, explicit_type, condition, condition_path = d, None, None, None
+                        condition_paths = None
+                    own_paths = list(condition_paths or ())
+                    if not own_paths and condition_path:
+                        own_paths = [condition_path]
+                    if name in declared_exts:
+                        existing = declared_exts[name]
+                        variants = list(existing[5])
+                        variants.extend((dir, explicit_type, path) for path in own_paths)
+                        declared_exts[name] = (*existing[:5], variants)
+                        continue
+                    variants = [(dir, explicit_type, path) for path in own_paths]
+                    declared_exts[name] = (
+                        dir,
+                        is_port,
+                        explicit_type,
+                        condition,
+                        condition_path,
+                        variants,
+                    )
         return declared_exts
 
     def _parse_connections(
         self,
         desc: DesignDescription,
         design: Design,
-        declared_exts: dict[str, tuple[PortDirection, bool]],
+        declared_exts: dict[
+            str,
+            tuple[PortDirection, bool, Optional[Logic], Optional[str], object, list],
+        ],
     ):
         for group in (desc.connections.ports, desc.connections.interfaces):
             for comp, maps in group.items():
@@ -224,12 +310,39 @@ class DesignDescriptionFrontend:
                     except DesignDescriptionFrontendException as e:
                         logger.warning(f"Skipping invalid connection: {e}")
 
-    def _add_ports(self, mod: Module, declared_exts: dict[str, tuple[PortDirection, bool]]):
-        for name, (dir, port) in declared_exts.items():
+    def _add_ports(
+        self,
+        mod: Module,
+        declared_exts: dict[
+            str,
+            tuple[PortDirection, bool, Optional[Logic], Optional[str], object, list],
+        ],
+    ):
+        for name, (
+            dir,
+            port,
+            explicit_type,
+            condition,
+            condition_path,
+            variants,
+        ) in declared_exts.items():
             if mod.ios.find_by_name(name) is not None:
                 continue
             if port:
-                mod.add_port(Port(name=name, direction=dir, type=Bit()))
+                external = Port(
+                    name=name,
+                    direction=dir,
+                    type=explicit_type or Bit(),
+                    condition=condition,
+                    condition_path=condition_path,
+                )
+                for variant_dir, variant_type, variant_path in variants:
+                    external.add_conditional_declaration(
+                        variant_path,
+                        variant_dir,
+                        variant_type or Bit(),
+                    )
+                mod.add_port(external)
             else:
                 logger.warning(
                     f"External interface '{name}' is not connected to anything in the hierarchy so"
@@ -247,28 +360,118 @@ class DesignDescriptionFrontend:
                 logger.warning(f"Skipping interconnect '{iname}' because of: {e}")
 
     def _parse_inout(self, desc: DesignDescription, design: Design):
-        for comp, io in desc.external.ports.inout:
-            try:
-                refio, refsig = self._resolve_ref(design, comp, io)
-                # Look if there is port with same name in module,
-                # and if there is add $n to name, where n is number
-                original_name = io
+        for entry in desc.external.ports.inout:
+            if isinstance(entry, DesignInoutFanout):
+                top_name = entry.name
+                fanout = list(entry.fanout)
+                explicit_type = self._inout_explicit_type(entry)
+                fanout_slices = entry.slices
+                condition = entry.condition
+                condition_path = entry.condition_path
+                direction_overrides = self._direction_overrides(top_name, entry.direction_overrides)
+            else:
+                # Legacy 2-tuple [comp, port]: the top-level inout name is the
+                # same as the inner port name, and there is exactly one fanout.
+                comp, io = entry
+                # A top port of the same name already exists: suffix `$n`.
+                top_name = io
                 n = 1
-                while design.parent.ports.find_by_name(io) is not None:
-                    io = f"{original_name}${n}"
+                while design.parent.ports.find_by_name(top_name) is not None:
+                    top_name = f"{io}${n}"
                     n += 1
-                port = self._parse_external(design, refsig, io, PortDirection.INOUT, True, comp)
-                if not isinstance(refio, ReferencedPort) or not isinstance(port, Port):
-                    raise DesignDescriptionFrontendException(
-                        "Not a port or not connected to a port"
-                    )
-            except DesignDescriptionFrontendException as e:
-                logger.warning(f"Skipping inout '{comp}.{io}' because: {e}'")
-                continue
+                fanout = [(comp, io)]
+                explicit_type = None
+                fanout_slices = {}
+                condition = None
+                condition_path = None
+                direction_overrides = {}
 
-            design.add_connection(
-                PortConnection(source=refio, target=ReferencedPort.external(port))
+            external_port: Optional[Port] = None
+            if not fanout:
+                # No submodule fanout: declare the boundary inout using the
+                # explicit type/bound from the design YAML. This handles
+                # pass-through inouts (e.g. an analog pad) that
+                # exist at the top boundary but are not connected to any
+                # submodule listed in the design.
+                port_type = explicit_type if explicit_type is not None else Bit()
+                external_port = Port(
+                    name=top_name,
+                    direction=PortDirection.INOUT,
+                    type=port_type,
+                    condition=condition,
+                    condition_path=condition_path,
+                    direction_overrides=direction_overrides,
+                )
+                design.parent.add_port(external_port)
+            for comp, io in fanout:
+                try:
+                    refio, refsig = self._resolve_ref(design, comp, io)
+                    if external_port is None:
+                        result = self._parse_external(
+                            design,
+                            refsig,
+                            top_name,
+                            PortDirection.INOUT,
+                            True,
+                            comp,
+                            explicit_type=explicit_type,
+                            condition=condition,
+                            condition_path=condition_path,
+                            direction_overrides=direction_overrides,
+                        )
+                        if not isinstance(result, Port):
+                            raise DesignDescriptionFrontendException(
+                                "External inout did not resolve to a port"
+                            )
+                        external_port = result
+                    if not isinstance(refio, ReferencedPort):
+                        raise DesignDescriptionFrontendException("Not connected to a port")
+                except DesignDescriptionFrontendException as e:
+                    logger.warning(f"Skipping inout '{comp}.{io}' because: {e}'")
+                    continue
+
+                # Per-fanout slice: this component sees `name[upper:lower]`
+                # rather than the full inout.
+                slice_for_comp = fanout_slices.get(comp) if fanout_slices else None
+                target_select = LogicSelect(logic=external_port.type)
+                if slice_for_comp is not None:
+                    target_select.ops.append(
+                        LogicBitSelect(
+                            slice=Dimensions(
+                                upper=ElaboratableValue(slice_for_comp[0]),
+                                lower=ElaboratableValue(slice_for_comp[1]),
+                            )
+                        )
+                    )
+
+                design.add_connection(
+                    PortConnection(
+                        source=refio,
+                        target=ReferencedPort.external(external_port, select=target_select),
+                    )
+                )
+
+    @staticmethod
+    def _inout_explicit_type(entry: DesignInoutFanout) -> Optional[Logic]:
+        # Reuse the existing IPCoreComplexSignal-shaped fields (bound/slice)
+        # so the inout type knob matches typed in:/out: ports.
+        if entry.bound is None and entry.slice is None:
+            return None
+        complex_sig = IPCoreComplexSignal(name=entry.name, bound=entry.bound, slice=entry.slice)
+        _, type, _, _ = IPCoreDescriptionFrontend.signal_shape(complex_sig)
+        return type
+
+    @staticmethod
+    def _direction_overrides(name: str, overrides: dict[str, str]) -> dict[str, PortDirection]:
+        if len(overrides or {}) > 1:
+            raise DesignDescriptionFrontendException(
+                f"External inout '{name}' has multiple direction_overrides; "
+                "only one conditional direction override is supported"
             )
+        return {
+            condition: PortDirection(direction)
+            for condition, direction in (overrides or {}).items()
+        }
 
     def _parse_hier(
         self, source: Optional[Path], desc: DesignDescription, name_hint: str
@@ -286,6 +489,77 @@ class DesignDescriptionFrontend:
             design=design,
             refs=[FileReference(source)] if source else (),
         )
+
+        for pname, pval in desc.parameters.items():
+            mod.add_parameter(
+                Parameter(
+                    name=pname,
+                    default_value=param_to_ir_param(pval),
+                    type=param_type(pval),
+                )
+            )
+
+        # Wrapper-level localparams (added after parameters so a localparam may
+        # reference a parameter declared above it). Header/body placement is
+        # decided by the SV backend based on whether the name is used in a port
+        # width, so the caller need not state it here.
+        for lpname, lpval in desc.localparams.items():
+            mod.add_parameter(
+                Parameter(
+                    name=lpname,
+                    default_value=param_to_ir_param(lpval),
+                    is_localparam=True,
+                    type=param_type(lpval),
+                )
+            )
+
+        for import_name in desc.imports:
+            mod.add_import(import_name)
+
+        mod._conditional_imports = [
+            (ci.condition, list(ci.packages)) for ci in desc.conditional_imports
+        ]
+
+        for group in desc.conditional_parameters:
+            mod.add_conditional_parameter_group(
+                group.condition,
+                [
+                    Parameter(
+                        name=name,
+                        default_value=param_to_ir_param(value),
+                        type=param_type(value),
+                    )
+                    for name, value in group.parameters.items()
+                ],
+            )
+
+        mod._conditional_assigns = [
+            (ca.lhs, ca.rhs, ca.condition) for ca in desc.conditional_assigns
+        ]
+
+        mod.name_is_expression = bool(desc.name_is_expression)
+        mod.prologue = desc.prologue
+        mod.epilogue = desc.epilogue
+        mod.header_parameter_macros = desc.header_parameter_macros
+        mod.connection_conditions = desc.connection_conditions
+
+        for net in desc.nets:
+            src_inst = src_port = None
+            if net.source is not None:
+                src_inst, src_port = net.source
+            mod.add_net(
+                net.name,
+                src_inst,
+                src_port,
+                list(net.fanout),
+                bound=net.bound,
+                condition=net.condition,
+                condition_path=net.condition_path,
+                primitive=net.primitive,
+            )
+
+        for inc in desc.module_includes:
+            mod.add_module_include(list(inc.includes), inc.condition)
 
         self._parse_components(desc, design, source)
         self._parse_parameters(desc, design)
@@ -585,9 +859,12 @@ class DesignDescriptionFrontend:
         :param io: The name of the referenced IO
         """
 
+        slice_match = _PORT_SLICE_RE.match(io)
+        base_io = slice_match.group(1) if slice_match is not None else io
+
         if comp is None:
             target_comp = None
-            target_sig = des.parent.ios.find_by_name(io)
+            target_sig = des.parent.ios.find_by_name(base_io)
             if target_sig is None:
                 raise DesignDescriptionFrontendException(
                     f"Design YAML references non-existent external: '{io}'"
@@ -598,7 +875,7 @@ class DesignDescriptionFrontend:
                 raise DesignDescriptionFrontendException(
                     f"Design YAML contains an unresolved component: '{comp}'"
                 )
-            target_sig = target_comp.module.ios.find_by_name(io)
+            target_sig = target_comp.module.ios.find_by_name(base_io)
             if target_sig is None:
                 raise DesignDescriptionFrontendException(
                     f"Design YAML references non-existent IO: '{io}' in component: '{comp}'"
@@ -608,12 +885,27 @@ class DesignDescriptionFrontend:
             if isinstance(target_sig, Interface)
             else ReferencedPort(instance=target_comp, io=target_sig)
         )
+        if slice_match is not None:
+            if not isinstance(refio, ReferencedPort):
+                raise DesignDescriptionFrontendException(
+                    f"Attempted sliced reference to interface: '{comp}.{io}'"
+                )
+            upper = slice_match.group(2).strip()
+            lower = (slice_match.group(3) or upper).strip()
+            refio.select.ops.append(
+                LogicBitSelect(
+                    slice=Dimensions(
+                        upper=ElaboratableValue(upper),
+                        lower=ElaboratableValue(lower),
+                    )
+                )
+            )
         return refio, target_sig
 
-    def _parse_connection(
+    def _parse_connection(  # noqa: C901
         self,
         des: Design,
-        decls: dict[str, tuple[PortDirection, bool]],
+        decls: dict[str, tuple[PortDirection, bool, Optional[Logic], Optional[str]]],
         comp: str,
         sig: str,
         ref: Union[int, str, tuple[str, str]],
@@ -628,23 +920,104 @@ class DesignDescriptionFrontend:
             ref = yaml.safe_load(ref)
             pass
 
-        if isinstance(ref, int):
+        if isinstance(ref, int) or (isinstance(ref, str) and _is_sv_literal(ref)):
             if inverted:
                 raise DesignDescriptionFrontendException(
                     f"Attempted to invert a constant value: '{comp}.{sig} -> ~{ref}'"
                 )
             if not isinstance(refio, ReferencedPort):
                 raise DesignDescriptionFrontendException(
-                    f"Attempted constant connection to an interface: '{comp}.{sig} -> {ref}'"
+                    f"Attempted expression connection to an interface: '{comp}.{sig} -> {ref}'"
                 )
             des.add_connection(ConstantConnection(source=ElaboratableValue(ref), target=refio))
             return
         elif isinstance(ref, str):
+            # Empty string means an explicitly open (unconnected) port.
+            if ref == "":
+                if not isinstance(refio, ReferencedPort):
+                    raise DesignDescriptionFrontendException(
+                        f"Attempted open connection to an interface: '{comp}.{sig} -> (open)'"
+                    )
+                des.add_connection(ConstantConnection(source=ElaboratableValue(""), target=refio))
+                return
+            if ref.strip().startswith("{"):
+                raise DesignDescriptionFrontendException(
+                    "Inline SystemVerilog concatenations are not supported"
+                )
+            # An expression of a generate_array's index variable, e.g.
+            # ``(1)'(k)`` driving a per-iteration constant.
+            loop = getattr(des.components.find_by_name(comp), "generate_array", None)
+            index_var = getattr(loop, "index_var", None)
+            if (
+                index_var
+                and re.search(r"[()'+\-*/%<>?:&|^~]", ref)
+                and re.search(rf"(?<![A-Za-z0-9_$]){re.escape(index_var)}(?![A-Za-z0-9_$])", ref)
+            ):
+                if not isinstance(refio, ReferencedPort):
+                    raise DesignDescriptionFrontendException(
+                        f"Attempted loop expression connection to an interface: "
+                        f"'{comp}.{sig} -> {ref}'"
+                    )
+                des.add_connection(ConstantConnection(source=ElaboratableValue(ref), target=refio))
+                return
+            # ``MTIP[8]`` / ``bus[7:0]`` on a declared external port.
+            slice_match = _BARE_EXTERNAL_SLICE_RE.match(ref.strip())
+            if slice_match is not None:
+                ext_base = slice_match.group(1)
+                if des.parent.ios.find_by_name(ext_base) is not None or ext_base in decls:
+                    if not isinstance(refio, ReferencedPort):
+                        raise DesignDescriptionFrontendException(
+                            f"Attempted sliced external connection to an interface: "
+                            f"'{comp}.{sig} -> {ref}'"
+                        )
+                    des.add_connection(
+                        ConstantConnection(source=ElaboratableValue(ref), target=refio)
+                    )
+                    return
+            # ``top.tracedStruct.member`` when ``top.tracedStruct`` is a declared
+            # external port: drive the component port from that SV expression.
+            if "." in ref and not _is_sv_literal(ref):
+                ext_base, _member = ref.split(".", 1)
+                if des.parent.ios.find_by_name(ext_base) is not None or ext_base in decls:
+                    if not isinstance(refio, ReferencedPort):
+                        raise DesignDescriptionFrontendException(
+                            f"Attempted struct-member connection to an interface: "
+                            f"'{comp}.{sig} -> {ref}'"
+                        )
+                    des.add_connection(
+                        ConstantConnection(source=ElaboratableValue(ref), target=refio)
+                    )
+                    return
             external = des.parent.ios.find_by_name(ref)
             if external is None:
                 if ref in decls:
+                    (
+                        dir_,
+                        is_port_,
+                        explicit_type_,
+                        condition_,
+                        condition_path_,
+                        variants_,
+                    ) = decls[ref]
+                    if (
+                        explicit_type_ is None
+                        and isinstance(refio, ReferencedPort)
+                        and len(refio.select.ops) == 1
+                        and isinstance(refio.select.ops[0], LogicBitSelect)
+                        and refio.select.ops[0].slice.upper == refio.select.ops[0].slice.lower
+                    ):
+                        explicit_type_ = Bit()
                     external = self._parse_external(
-                        des, refsig, ref, decls[ref][0], decls[ref][1], comp
+                        des,
+                        refsig,
+                        ref,
+                        dir_,
+                        is_port_,
+                        comp,
+                        explicit_type=explicit_type_,
+                        condition=condition_,
+                        condition_path=condition_path_,
+                        conditional_declarations=variants_,
                     )
                     del decls[ref]
                 else:
@@ -657,7 +1030,23 @@ class DesignDescriptionFrontend:
                 else ReferencedPort.external(external)
             )
         else:
+            # Source ref is a sequence. The 2-element form
+            # ``[src_inst, src_port]`` is the full-port reference. The
+            # 4-element form ``[src_inst, src_port, upper, lower]`` adds
+            # a bit-select slice — the source is wired as
+            # ``src_inst.src_port[upper:lower]``, exposing only that
+            # subrange to the target. Mirrors the per-fanout-slice shape
+            # ``_parse_inout`` already uses for inout fanouts.
             srcref, _ = self._resolve_ref(des, ref[0], ref[1])
+            if len(ref) >= 4 and isinstance(srcref, ReferencedPort):
+                srcref.select.ops.append(
+                    LogicBitSelect(
+                        slice=Dimensions(
+                            upper=ElaboratableValue(ref[2]),
+                            lower=ElaboratableValue(ref[3]),
+                        )
+                    )
+                )
 
         if isinstance(srcref, ReferencedPort) and isinstance(refio, ReferencedPort):
             des.add_connection(PortConnection(source=srcref, target=refio, invert=inverted))
@@ -681,18 +1070,36 @@ class DesignDescriptionFrontend:
         dir: PortDirection,
         is_port: bool,
         comp: str,
+        explicit_type: Optional[Logic] = None,
+        condition: Optional[str] = None,
+        condition_path=None,
+        conditional_declarations=None,
+        direction_overrides: Optional[dict[str, PortDirection]] = None,
     ) -> Union[Port, Interface]:
         """
-        Add an external IO to the design with its type inferred
-        from the other side of the connection.
+        Add an external IO to the design. The type is taken from the explicit
+        declaration in design.yaml when present, otherwise inferred from the
+        inner port the external is wired to.
         """
         if isinstance(conn_to, Port):
             if not is_port:
                 raise DesignDescriptionFrontendException(
                     f"External '{name}' was declared as an interface, but tries to represent a port"
                 )
-            # TODO elab params here
-            io = Port(name=name, direction=dir, type=conn_to.type)
+            io = Port(
+                name=name,
+                direction=dir,
+                type=explicit_type if explicit_type is not None else conn_to.type,
+                condition=condition,
+                condition_path=condition_path,
+                direction_overrides=direction_overrides,
+            )
+            for variant_dir, variant_type, variant_path in conditional_declarations or []:
+                io.add_conditional_declaration(
+                    variant_path,
+                    variant_dir,
+                    variant_type or Bit(),
+                )
             des.parent.add_port(io)
         else:
             if is_port:

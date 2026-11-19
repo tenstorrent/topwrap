@@ -235,8 +235,12 @@ class BuildPipeline:
         fuse: bool = False,
         fuse_part: Optional[str] = None,
         fuse_src_dirs: Optional[list[Path]] = None,
+        sort_io: bool = False,
+        implicit_ports: bool = False,
     ):
-        outputs: list[OutputStage] = [SystemVerilogOutputStage()]
+        outputs: list[OutputStage] = [
+            SystemVerilogOutputStage(sort_io=sort_io, implicit_ports=implicit_ports)
+        ]
         if fuse:
             outputs += [FuseSocOutputStage(fuse_part, fuse_src_dirs)]
 

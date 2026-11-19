@@ -140,6 +140,8 @@ def generate_main(
     specification: Annotated[bool, Parameter(group=output_types_group)] = False,
     iface_compliance: bool = False,
     flatten_interfaces: bool = False,
+    sort_io: bool = False,
+    implicit_ports: bool = False,
 ):
     """Generate SystemVerilog from a top design YAML file.
 
@@ -171,6 +173,12 @@ def generate_main(
         Force interface compliance checking.
     flatten_interfaces
         Transform external interfaces on the top module into plain ports
+    sort_io
+        Sort top-level ports (by interface prefix, direction, name) and
+        internal nets alphabetically for readability.
+    implicit_ports
+        Emit a port connection whose signal has the port's name as ``.name``
+        instead of ``.name(name)``.
     """
     gensrc_dir = Path(target_dir) / Path("src")
 
@@ -189,6 +197,8 @@ def generate_main(
                 fuse=fusesoc,
                 fuse_part=part,
                 fuse_src_dirs=list(sources),
+                sort_io=sort_io,
+                implicit_ports=implicit_ports,
             )
             pipeline.transformations += additional_trans
             pipeline.run_files([], design, outdir)

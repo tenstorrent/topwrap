@@ -30,7 +30,6 @@ from topwrap.frontend.yaml.design_schema import (
     ConnectionsSection,
     DesignDescription,
     DesignExternalIntfs,
-    DesignExternalPortDefinition,
     DesignExternalPorts,
     DesignExternalSection,
     DesignInverterPosition,
@@ -603,9 +602,9 @@ class DesignDescriptionBackend(Backend[DesignDescriptionOutput]):
 
         def represent_port(port: Port):
             if isinstance(port.type, LogicArray) and isinstance(port.type.item, Bit):
-                return DesignExternalPortDefinition(
+                return IPCoreComplexSignal(
                     name=port.name,
-                    bound=[(dim.upper.value, dim.lower.value) for dim in port.type.dimensions],
+                    bound=tuple((dim.upper.value, dim.lower.value) for dim in port.type.dimensions),
                 )
             return port.name
 
